@@ -7,6 +7,7 @@ let current = null;
 let edit = null;
 let filters = {};
 let availableVenues = new Set();
+let pendingSaveRefresh = null;
 const restartForAvailability = "Restart Cupbase with python3 cupbase_web.py, then reload this page.";
 
 async function request(path, body) {
@@ -158,7 +159,9 @@ function autocomplete(input, options, { commaSeparated = false } = {}) {
       const option = matches[active];
       if (option) {
         pick(option);
-        if (input.id !== "keyword" && input.id !== "available_at") event.preventDefault();
+        if (input.form?.id !== "product-form" && input.id !== "keyword" && input.id !== "available_at") {
+          event.preventDefault();
+        }
       } else close();
     } else if (event.key === "Escape" && !list.hidden) {
       close();
@@ -267,7 +270,7 @@ function navigation() {
 }
 
 function move(direction) {
-  if (!data) return;
+  if (!data || byId("product-form").inert) return;
   const { products, index } = navigation();
   const next = index >= 0 ? index + direction : direction > 0 ? 0 : products.length - 1;
   if (products[next]) showProduct(products[next]);
@@ -284,6 +287,7 @@ function showProduct(product) {
   byId("sold").checked = product?.sold === 1;
   byId("handle").checked = product?.handle === 1;
   byId("product-qr").disabled = !product;
+  byId("add-product-photo").disabled = !product;
   for (const name of productFields) {
     const value = product?.[name];
     const input = byId(name);
@@ -329,7 +333,7 @@ function renderAvailability() {
 
 async function updateAvailability(id, remove = false) {
   const save = byId("save-product");
-  if (byId("sold").checked || save.disabled) return false;
+  if (byId("sold").checked || save.disabled || pendingSaveRefresh) return false;
   const product = current;
   try {
     if (product && product.sold !== 1) {
@@ -458,6 +462,9 @@ function renderRecords() {
     const table = element("table");
     table.setAttribute("aria-label", label(tableName));
     const headings = table.createTHead().insertRow();
+    const actionHeading = element("th", undefined, "record-action");
+    actionHeading.append(element("span", "Actions", "sr-only"));
+    headings.append(actionHeading);
     for (const column of columns) headings.append(element("th", label(column.name)));
     const body = table.createTBody();
     for (const row of rows) {
@@ -468,16 +475,26 @@ function renderRecords() {
       line.addEventListener("keydown", event => {
         if (event.target === line && event.key === "Enter") openEditor(tableName, row);
       });
+      const action = line.insertCell();
+      action.className = "record-action";
+      const editButton = element("button", "Edit", "record-edit");
+      editButton.type = "button";
+      editButton.setAttribute("aria-label", `Edit ${tableName} record #${row[columns[0].name]}`);
+      editButton.addEventListener("click", () => openEditor(tableName, row));
+      action.append(editButton);
       for (const column of columns) {
         const value = row[column.name];
         const cell = line.insertCell();
         if (typeof value === "string" && value) cell.append(clippedText(value, label(column.name)));
+        else if (tableName === "photos" && column.name === "image" && value != null) {
+          cell.textContent = `${Math.round(value / 1000)} KB`;
+        }
         else cell.textContent = value == null ? "—" : column.type === "BLOB" ? `${value} bytes` : value;
       }
     }
     if (!rows.length) {
       const empty = body.insertRow().insertCell();
-      empty.colSpan = columns.length;
+      empty.colSpan = columns.length + 1;
       empty.className = "empty-table";
       empty.textContent = "No records yet.";
     }
@@ -490,7 +507,8 @@ function renderRecords() {
   records.replaceChildren(...cards);
 }
 
-function openEditor(table, row) {
+function openEditor(table, row, { productId } = {}) {
+  if (pendingSaveRefresh || byId("product-form").inert) return;
   const columns = data.tables[table].columns;
   const visibleColumns = table === "keywords" ? columns.filter(column => !column.pk) : columns;
   edit = { table, id: row?.[columns[0].name] ?? null };
@@ -521,15 +539,21 @@ function openEditor(table, row) {
         input.type = "number";
         input.step = column.type === "REAL" ? "any" : "1";
       }
-      input.value = row?.[column.name] ?? "";
+      input.value = row?.[column.name] ?? (column.name === "product_id" ? productId ?? "" : "");
       field.append(heading, input);
     }
     return field;
   });
   byId("record-fields").replaceChildren(...fields);
   byId("record-dialog").showModal();
-  fields[visibleColumns[0].pk ? 1 : 0].querySelector("input").focus();
+  const firstInput = productId != null ? byId("edit-image")
+    : fields[visibleColumns[0].pk ? 1 : 0].querySelector("input");
+  firstInput.focus();
 }
+
+byId("add-product-photo").addEventListener("click", () => {
+  if (current) openEditor("photos", null, { productId: current.product_id });
+});
 
 function readFile(file) {
   return new Promise((resolve, reject) => {
@@ -551,13 +575,43 @@ function recordBusy(busy) {
 }
 
 async function finishRecordEdit(message) {
-  await refreshData();
-  renderAvailability();
-  renderKeywords();
-  renderPhotos();
   byId("record-dialog").close();
-  status(message);
+  await refreshAfterSave(message, () => {
+    renderAvailability();
+    renderKeywords();
+    renderPhotos();
+  });
 }
+
+async function retrySavedRefresh() {
+  const button = byId("retry-refresh");
+  if (!pendingSaveRefresh || button.disabled) return;
+  const { message, afterRefresh } = pendingSaveRefresh;
+  button.disabled = true;
+  try {
+    await refreshData();
+    byId("product-form").inert = false;
+    afterRefresh();
+    pendingSaveRefresh = null;
+    button.hidden = true;
+    status(message);
+  } catch {
+    byId("product-form").inert = true;
+    button.hidden = false;
+    status(`${message} The view could not refresh. Use Retry refresh to update it.`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function refreshAfterSave(message, afterRefresh) {
+  pendingSaveRefresh = { message, afterRefresh };
+  byId("product-form").inert = true;
+  status(message);
+  await retrySavedRefresh();
+}
+
+byId("retry-refresh").addEventListener("click", retrySavedRefresh);
 
 byId("record-form").addEventListener("submit", async event => {
   event.preventDefault();
@@ -633,7 +687,7 @@ byId("availability-form").addEventListener("submit", async event => {
 
 byId("product-filters").addEventListener("submit", event => {
   event.preventDefault();
-  if (!data) return;
+  if (!data || byId("product-form").inert) return;
   const model = byId("filter-model");
   const venue = byId("filter-available");
   const keyword = byId("filter-keyword");
@@ -652,7 +706,11 @@ byId("product-filters").addEventListener("submit", event => {
   if (!products.length) status("No products match these filters.");
 });
 
-byId("product-filters").addEventListener("reset", () => {
+byId("product-filters").addEventListener("reset", event => {
+  if (byId("product-form").inert) {
+    event.preventDefault();
+    return;
+  }
   filters = {};
   delete byId("filter-model").dataset.choiceId;
   delete byId("filter-available").dataset.choiceId;
@@ -677,12 +735,21 @@ byId("sold").addEventListener("change", () => {
   toggleSaleFields();
 });
 
-byId("product-form").addEventListener("submit", async event => {
+const productForm = byId("product-form");
+productForm.addEventListener("keydown", event => {
+  if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || event.target.tagName !== "INPUT") return;
+  event.preventDefault();
+  if (!event.repeat && !productForm.inert && !byId("save-product").disabled) productForm.requestSubmit();
+});
+
+productForm.addEventListener("submit", async event => {
   event.preventDefault();
   if (!data) return;
   const button = byId("save-product");
-  if (button.disabled) return;
+  if (button.disabled || productForm.inert) return;
+  const focused = document.activeElement;
   button.disabled = true;
+  productForm.inert = true;
   try {
     const available = byId("available_at");
     const sold = byId("sold").checked;
@@ -707,20 +774,25 @@ byId("product-form").addEventListener("submit", async event => {
       } else values[name] = input.value.trim();
     }
     const result = await request("/api/table/products", { id: current?.product_id ?? null, values });
-    await refreshData();
-    showProduct(data.tables.products.rows.find(row => row.product_id === result.id));
-    status("Product saved.");
+    await refreshAfterSave(`Product #${result.id} saved.`, () => {
+      const saved = data.tables.products.rows.find(row => row.product_id === result.id);
+      if (saved) showProduct(saved);
+      if (focused?.tagName === "INPUT" && productForm.contains(focused) && !focused.disabled) {
+        focused.focus({ preventScroll: true });
+      }
+    });
   } catch (error) {
     status(error.message, true);
   } finally {
     button.disabled = false;
+    productForm.inert = Boolean(pendingSaveRefresh);
   }
 });
 
 byId("keyword-form").addEventListener("submit", async event => {
   event.preventDefault();
   const input = byId("keyword");
-  if (!current || !input.value.trim()) return;
+  if (!current || !input.value.trim() || productForm.inert) return;
   try {
     await request("/api/keyword", { product_id: current.product_id, keyword: input.value.trim() });
     await refreshData();
@@ -733,14 +805,14 @@ byId("keyword-form").addEventListener("submit", async event => {
 });
 byId("product-search").addEventListener("submit", event => {
   event.preventDefault();
-  if (!data) return;
+  if (!data || productForm.inert) return;
   const id = BigInt(byId("search-id").value).toString();
   const product = data.tables.products.rows.find(row => row.product_id === id);
   if (product) showProduct(product);
   else status("No product with that ID.", true);
 });
 byId("new-product").addEventListener("click", () => {
-  if (!data) return;
+  if (!data || productForm.inert) return;
   showProduct(null);
   byId("model_id").focus();
 });

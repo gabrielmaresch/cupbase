@@ -93,7 +93,7 @@
               <input id="customer_id" type="text" autocomplete="off" placeholder="Choose or type a customer">
             </div>
             <div class="product-actions">
-              <button class="primary" id="save-product">Save product</button>
+              <button class="primary" id="save-product" title="Save product (Return)">Save product</button>
               <button id="product-qr" type="button" disabled>Generate QR</button>
             </div>
           </form>
@@ -112,7 +112,10 @@
         <aside class="photo-panel" aria-labelledby="photos-heading">
           <div class="photo-header">
             <h2 id="photos-heading">Photo preview</h2>
-            <span id="photo-count"></span>
+            <div class="photo-actions">
+              <span id="photo-count"></span>
+              <button id="add-product-photo" type="button" disabled>Add photo</button>
+            </div>
           </div>
           <div class="photo-preview">
             <img id="photo-image" alt="" hidden>
@@ -132,6 +135,7 @@
         </aside>
       </div>
       <p id="status" role="status" class="status"></p>
+      <button id="retry-refresh" type="button" hidden>Retry refresh</button>
     </section>
 
     <section aria-labelledby="records-heading">

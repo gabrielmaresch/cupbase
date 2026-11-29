@@ -137,6 +137,7 @@ label:has(+ input:disabled),
 .status { color: var(--muted); font-size: .9rem; padding: 0 1.2rem .75rem; }
 .status:empty { display: none; }
 .status[data-error], #dialog-error { color: #992d33; }
+#retry-refresh { margin: 0 1.2rem .75rem; font-size: .9rem; }
 
 .photo-panel {
   display: grid; grid-template-rows: auto 1fr auto; gap: .65rem;
@@ -144,6 +145,8 @@ label:has(+ input:disabled),
   background: #f7faf9; border-bottom-right-radius: var(--radius);
 }
 .photo-header, .photo-footer { display: flex; justify-content: space-between; align-items: center; gap: .6rem; }
+.photo-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: .45rem; }
+.photo-actions button, .record-edit { font-size: .875rem; min-height: 1.9rem; padding: .2rem .5rem; }
 #photo-count, #photo-name { color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }
 #photo-name { flex: 1; min-width: 0; }
 .photo-preview {
@@ -201,6 +204,7 @@ label:has(+ input:disabled),
 .keyword-library .empty-table { padding: .25rem 0; }
 table { width: 100%; border-collapse: collapse; font-size: .9rem; text-align: left; }
 th, td { padding: .55rem .7rem; min-width: 4rem; }
+.record-action { width: 1%; padding-inline: .45rem; }
 thead { position: sticky; top: 0; background: #f0f6f3; }
 th { color: #34564d; font-weight: 650; }
 td { border-top: 1px solid #eaf0ee; overflow-wrap: anywhere; }
