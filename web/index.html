@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cupbase</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell brand">
+      <span class="brand-mark" aria-hidden="true">C</span>
+      <strong>Cupbase</strong>
+      <span class="local">Local workspace</span>
+    </div>
+  </header>
+  <main class="shell">
+    <form id="product-filters" class="card filter-bar" aria-label="Filter products">
+      <div class="filter-field">
+        <label for="filter-model">Model</label>
+        <input id="filter-model" type="text" autocomplete="off" placeholder="Any model">
+      </div>
+      <div class="filter-field">
+        <label for="filter-handle">Handle</label>
+        <select id="filter-handle"><option value="">Any</option><option value="1">Yes</option><option value="0">No</option></select>
+      </div>
+      <div class="filter-field">
+        <label for="filter-sold">Sold</label>
+        <select id="filter-sold"><option value="">Any</option><option value="1">Yes</option><option value="0">No</option></select>
+      </div>
+      <div class="filter-field">
+        <label for="filter-keyword">Keyword</label>
+        <input id="filter-keyword" type="text" autocomplete="off" placeholder="Any keyword">
+      </div>
+      <button class="primary">Filter</button>
+      <button type="reset">Clear</button>
+      <output id="filter-count" aria-live="polite"></output>
+    </form>
+    <section class="card workspace" aria-labelledby="products-heading">
+      <header class="workspace-header">
+        <div>
+          <h1 id="products-heading">Products</h1>
+          <p id="product-position">New product</p>
+        </div>
+        <div class="toolbar">
+          <form id="product-search" aria-label="Find a product">
+            <label class="sr-only" for="search-id">Product ID</label>
+            <input id="search-id" type="text" inputmode="numeric" pattern="-?[0-9]+" placeholder="Product ID" required>
+            <button>Find</button>
+          </form>
+          <div class="arrows">
+            <button id="previous" type="button" aria-label="Previous product">←</button>
+            <button id="next" type="button" aria-label="Next product">→</button>
+          </div>
+          <button id="new-product" type="button">New</button>
+        </div>
+      </header>
+
+      <div class="product-layout">
+        <div class="product-details">
+          <form id="product-form">
+            <div class="product-fields">
+              <label for="product_id">Product ID</label>
+              <input id="product_id" type="text" inputmode="numeric" pattern="-?[0-9]+" placeholder="Auto if blank">
+              <label for="model_id">Model</label>
+              <input id="model_id" type="text" autocomplete="off" placeholder="Choose or type a model">
+              <label for="production_date">Production date</label>
+              <input id="production_date" type="text" placeholder="YYYY-MM-DD">
+              <label for="price">Price</label>
+              <input id="price" type="number" step="any" inputmode="decimal" placeholder="0.00">
+              <label for="handle">Handle</label>
+              <input id="handle" type="checkbox">
+              <label for="sold">Sold</label>
+              <input id="sold" type="checkbox">
+              <label for="sold_at">Sold at</label>
+              <input id="sold_at" type="text" autocomplete="off" placeholder="Choose or type a venue">
+              <label for="customer_id">Customer</label>
+              <input id="customer_id" type="text" autocomplete="off" placeholder="Choose or type a customer">
+            </div>
+            <div class="product-actions">
+              <button class="primary" id="save-product">Save product</button>
+              <button id="product-qr" type="button" disabled>Generate QR</button>
+            </div>
+          </form>
+          <form id="keyword-form" class="keyword-form">
+            <label for="keyword">Keywords</label>
+            <div id="keyword-tags" class="tags"></div>
+            <input id="keyword" type="text" autocomplete="off" placeholder="Type a keyword, then press Return">
+          </form>
+        </div>
+
+        <aside class="photo-panel" aria-labelledby="photos-heading">
+          <div class="photo-header">
+            <h2 id="photos-heading">Photo preview</h2>
+            <span id="photo-count"></span>
+          </div>
+          <div class="photo-preview">
+            <img id="photo-image" alt="" hidden>
+            <div id="photo-empty" class="photo-empty">
+              <span class="photo-icon" aria-hidden="true"></span>
+              <span>Save a product to preview its photos.</span>
+            </div>
+          </div>
+          <div class="photo-footer">
+            <p id="photo-name"></p>
+            <div id="photo-options" class="photo-options"></div>
+          </div>
+        </aside>
+      </div>
+      <p id="status" role="status" class="status"></p>
+    </section>
+
+    <section aria-labelledby="records-heading">
+      <h2 id="records-heading" class="records-heading">Records</h2>
+      <div id="records" class="records"></div>
+    </section>
+  </main>
+
+  <dialog id="record-dialog" aria-labelledby="dialog-title">
+    <form id="record-form">
+      <h2 id="dialog-title"></h2>
+      <div id="record-fields"></div>
+      <p id="dialog-error" role="alert"></p>
+      <footer>
+        <button type="button" id="cancel-edit">Cancel</button>
+        <button class="primary" id="save-record">Save</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="qr-dialog" aria-labelledby="qr-title">
+    <h2 id="qr-title">Product QR code</h2>
+    <img id="qr-image" alt="Product QR code">
+    <p id="qr-error" role="alert"></p>
+    <footer>
+      <button type="button" id="close-qr">Close</button>
+      <a id="download-qr" class="primary download" download>Download PNG</a>
+    </footer>
+  </dialog>
+</body>
+</html>
