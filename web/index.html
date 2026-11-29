@@ -22,6 +22,10 @@
         <input id="filter-model" type="text" autocomplete="off" placeholder="Any model">
       </div>
       <div class="filter-field">
+        <label for="filter-available">Available at</label>
+        <input id="filter-available" type="text" autocomplete="off" placeholder="Any venue">
+      </div>
+      <div class="filter-field">
         <label for="filter-handle">Handle</label>
         <select id="filter-handle"><option value="">Any</option><option value="1">Yes</option><option value="0">No</option></select>
       </div>
@@ -30,8 +34,8 @@
         <select id="filter-sold"><option value="">Any</option><option value="1">Yes</option><option value="0">No</option></select>
       </div>
       <div class="filter-field">
-        <label for="filter-keyword">Keyword</label>
-        <input id="filter-keyword" type="text" autocomplete="off" placeholder="Any keyword">
+        <label for="filter-keyword">Keywords</label>
+        <input id="filter-keyword" type="text" autocomplete="off" placeholder="e.g. glazed, blue">
       </div>
       <button class="primary">Filter</button>
       <button type="reset">Clear</button>
@@ -63,18 +67,28 @@
             <div class="product-fields">
               <label for="product_id">Product ID</label>
               <input id="product_id" type="text" inputmode="numeric" pattern="-?[0-9]+" placeholder="Auto if blank">
-              <label for="model_id">Model</label>
-              <input id="model_id" type="text" autocomplete="off" placeholder="Choose or type a model">
+              <div class="product-summary">
+                <label for="model_id">Model</label>
+                <input id="model_id" type="text" autocomplete="off" placeholder="Choose or type a model">
+                <div class="product-flags">
+                  <label><input id="handle" type="checkbox">Handle</label>
+                </div>
+              </div>
               <label for="production_date">Production date</label>
               <input id="production_date" type="text" placeholder="YYYY-MM-DD">
-              <label for="price">Price</label>
-              <input id="price" type="number" step="any" inputmode="decimal" placeholder="0.00">
-              <label for="handle">Handle</label>
-              <input id="handle" type="checkbox">
-              <label for="sold">Sold</label>
-              <input id="sold" type="checkbox">
-              <label for="sold_at">Sold at</label>
-              <input id="sold_at" type="text" autocomplete="off" placeholder="Choose or type a venue">
+              <div class="product-summary">
+                <label for="price">Price (€)</label>
+                <input id="price" type="number" step="any" inputmode="decimal" placeholder="0.00">
+                <div class="product-flags">
+                  <label><input id="sold" type="checkbox">Sold</label>
+                </div>
+              </div>
+              <div class="product-sale">
+                <label for="sold_at">Sold at</label>
+                <input id="sold_at" type="text" autocomplete="off" placeholder="Choose or type a venue">
+                <label for="sold_on">On</label>
+                <input id="sold_on" type="date">
+              </div>
               <label for="customer_id">Customer</label>
               <input id="customer_id" type="text" autocomplete="off" placeholder="Choose or type a customer">
             </div>
@@ -82,6 +96,11 @@
               <button class="primary" id="save-product">Save product</button>
               <button id="product-qr" type="button" disabled>Generate QR</button>
             </div>
+          </form>
+          <form id="availability-form" class="keyword-form">
+            <label for="available_at">Available at</label>
+            <div id="available-tags" class="tags"></div>
+            <input id="available_at" type="text" autocomplete="off" placeholder="Choose a venue">
           </form>
           <form id="keyword-form" class="keyword-form">
             <label for="keyword">Keywords</label>
@@ -104,7 +123,11 @@
           </div>
           <div class="photo-footer">
             <p id="photo-name"></p>
-            <div id="photo-options" class="photo-options"></div>
+            <div id="photo-options" class="photo-options" hidden>
+              <button type="button" id="previous-photo" aria-label="Previous photo">←</button>
+              <output id="photo-position" aria-label="Photo position" aria-live="polite"></output>
+              <button type="button" id="next-photo" aria-label="Next photo">→</button>
+            </div>
           </div>
         </aside>
       </div>
@@ -115,14 +138,42 @@
       <h2 id="records-heading" class="records-heading">Records</h2>
       <div id="records" class="records"></div>
     </section>
+    <section class="macro-section" aria-labelledby="macro-heading">
+      <h2 id="macro-heading">Macros</h2>
+      <button id="open-venue-macro" class="macro-tile" type="button">
+        <span aria-hidden="true">+</span>
+        Add products to venue
+      </button>
+      <button id="open-remove-venue-macro" class="macro-tile macro-remove" type="button">
+        <span aria-hidden="true">−</span>
+        Remove all products from venue
+      </button>
+    </section>
   </main>
 
+  <dialog id="venue-macro" aria-labelledby="venue-macro-title">
+    <form id="venue-macro-form" class="macro-form">
+      <h2 id="venue-macro-title">Add products to venue</h2>
+      <label for="macro-venue">Venue</label>
+      <select id="macro-venue" required></select>
+      <label id="macro-ids-label" for="macro-ids">Product IDs</label>
+      <input id="macro-ids" type="text" required placeholder="1-4, 8-10, 13">
+      <p id="macro-error" role="alert"></p>
+      <ul id="macro-plan" aria-live="polite" hidden></ul>
+      <footer>
+        <button id="close-venue-macro" type="button">Close</button>
+        <button id="preview-venue-macro" type="submit">Preview</button>
+        <button id="apply-venue-macro" class="primary" type="button" disabled>Apply</button>
+      </footer>
+    </form>
+  </dialog>
   <dialog id="record-dialog" aria-labelledby="dialog-title">
     <form id="record-form">
       <h2 id="dialog-title"></h2>
       <div id="record-fields"></div>
       <p id="dialog-error" role="alert"></p>
       <footer>
+        <button type="button" id="erase-record" class="danger" hidden>Erase</button>
         <button type="button" id="cancel-edit">Cancel</button>
         <button class="primary" id="save-record">Save</button>
       </footer>
@@ -136,6 +187,13 @@
       <button type="button" id="close-qr">Close</button>
       <a id="download-qr" class="primary download" download>Download PNG</a>
     </footer>
+  </dialog>
+  <dialog id="text-dialog" aria-labelledby="text-title">
+    <h2 id="text-title"></h2>
+    <p id="text-content"></p>
+    <form method="dialog">
+      <footer><button>Close</button></footer>
+    </form>
   </dialog>
 </body>
 </html>

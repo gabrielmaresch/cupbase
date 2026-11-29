@@ -35,6 +35,7 @@ CREATE TABLE products (
     sold_at INT,
     customer_id INT,
     handle BOOLEAN NOT NULL DEFAULT 0 CHECK (handle IN (0, 1)),
+    sold_on DATE,
 
     FOREIGN KEY (model_id)
         REFERENCES models(model_id),
@@ -57,6 +58,12 @@ CREATE TABLE product_keywords (
 
     FOREIGN KEY (keyword_id)
         REFERENCES keywords(keyword_id)
+);
+
+CREATE TABLE product_availability (
+    product_key INTEGER NOT NULL REFERENCES products(product_key),
+    venue_id INTEGER NOT NULL REFERENCES venues(venue_id),
+    PRIMARY KEY (product_key, venue_id)
 );
 
 

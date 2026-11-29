@@ -1,11 +1,13 @@
 const byId = id => document.getElementById(id);
-const productFields = ["product_id", "model_id", "production_date", "price", "sold_at", "customer_id"];
+const productFields = ["product_id", "model_id", "production_date", "price", "sold_at", "sold_on", "customer_id"];
 const lookupFields = { model_id: "model", sold_at: "venue", customer_id: "customer" };
 const recordTables = ["models", "venues", "customers", "keywords", "photos"];
 let data;
 let current = null;
 let edit = null;
 let filters = {};
+let availableVenues = new Set();
+const restartForAvailability = "Restart Cupbase with python3 cupbase_web.py, then reload this page.";
 
 async function request(path, body) {
   const options = body === undefined ? {} : {
@@ -13,6 +15,9 @@ async function request(path, body) {
   };
   const response = await fetch(path, options);
   const result = await response.json();
+  if (response.status === 404 && path.startsWith("/api/availability")) {
+    throw new Error(restartForAvailability);
+  }
   if (!response.ok) throw new Error(result.error);
   return result;
 }
@@ -33,7 +38,50 @@ function label(name) {
   return name.replaceAll("_", " ").replace(/^./, letter => letter.toUpperCase());
 }
 
-function autocomplete(input, options) {
+const textObserver = new ResizeObserver(entries => {
+  for (const { target } of entries) {
+    const overflow = target.scrollWidth > target.clientWidth;
+    target.toggleAttribute("data-overflow", overflow);
+    target.setAttribute("aria-disabled", String(!overflow));
+    target.tabIndex = overflow ? 0 : -1;
+  }
+});
+
+function clippedText(value, field) {
+  const button = element("button", value, "clipped-text");
+  button.type = "button";
+  button.tabIndex = -1;
+  button.addEventListener("click", () => {
+    if (button.scrollWidth <= button.clientWidth) return;
+    byId("text-title").textContent = field;
+    byId("text-content").textContent = value;
+    byId("text-dialog").showModal();
+  });
+  textObserver.observe(button);
+  return button;
+}
+
+function keywordParts(text) {
+  const parts = [];
+  let start = 0;
+  let quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    if (text[index] === '"') quoted = !quoted;
+    else if (text[index] === "," && !quoted) {
+      parts.push(text.slice(start, index));
+      start = index + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function keywordTerm(part) {
+  const text = part.trim();
+  return text.startsWith('"') ? text.slice(1).replace(/"$/, "").replaceAll('""', '"') : text;
+}
+
+function autocomplete(input, options, { commaSeparated = false } = {}) {
   const wrapper = element("div", undefined, "autocomplete");
   const list = element("div", undefined, "autocomplete-list");
   list.id = `${input.id}-options`;
@@ -46,6 +94,7 @@ function autocomplete(input, options) {
   input.setAttribute("aria-controls", list.id);
   let matches = [];
   let active = -1;
+  const queryText = () => commaSeparated ? keywordTerm(keywordParts(input.value).at(-1)) : input.value;
 
   function close() {
     list.hidden = true;
@@ -55,15 +104,22 @@ function autocomplete(input, options) {
   }
 
   function pick(option) {
-    input.value = option.label;
-    input.dataset.choiceId = String(option.value);
+    if (commaSeparated) {
+      const parts = keywordParts(input.value);
+      const name = /[",]/.test(option.label) ? `"${option.label.replaceAll('"', '""')}"` : option.label;
+      parts[parts.length - 1] = parts.length > 1 ? ` ${name}` : name;
+      input.value = parts.join(",");
+    } else {
+      input.value = option.label;
+      input.dataset.choiceId = String(option.value);
+    }
     close();
   }
 
   function show() {
     close();
     if (input.disabled) return;
-    const query = input.value.trim().toLowerCase();
+    const query = queryText().trim().toLowerCase();
     matches = options().filter(option =>
       option.label.toLowerCase().includes(query) || option.alternate?.toLowerCase().includes(query));
     list.replaceChildren(...matches.map((option, index) => {
@@ -81,7 +137,7 @@ function autocomplete(input, options) {
 
   list.addEventListener("mousedown", event => event.preventDefault());
   input.addEventListener("focus", show);
-  input.addEventListener("click", () => { if (!input.value) show(); });
+  input.addEventListener("click", () => { if (!queryText().trim()) show(); });
   input.addEventListener("blur", close);
   input.addEventListener("input", () => {
     delete input.dataset.choiceId;
@@ -99,9 +155,10 @@ function autocomplete(input, options) {
       input.setAttribute("aria-activedescendant", row.id);
       row.scrollIntoView({ block: "nearest" });
     } else if (event.key === "Enter") {
-      if (active >= 0) {
-        pick(matches[active]);
-        if (input.id !== "keyword") event.preventDefault();
+      const option = matches[active];
+      if (option) {
+        pick(option);
+        if (input.id !== "keyword" && input.id !== "available_at") event.preventDefault();
       } else close();
     } else if (event.key === "Escape" && !list.hidden) {
       close();
@@ -116,7 +173,15 @@ function productOptions(field) {
   const sources = { model_id: "models", sold_at: "venues", customer_id: "customers" };
   const source = sources[field];
   const primaryKey = data.tables[source].columns[0].name;
-  const options = data.tables[source].rows.map(row => {
+  const rows = data.tables[source].rows;
+  const venueNames = new Map();
+  if (source === "venues") {
+    for (const row of rows) {
+      const name = (row.name?.trim() || "(unnamed)").toLowerCase();
+      venueNames.set(name, (venueNames.get(name) ?? 0) + 1);
+    }
+  }
+  const options = rows.map(row => {
     const value = row[primaryKey];
     if (source === "models") {
       const model = row.name?.trim() || "(unnamed)";
@@ -124,7 +189,12 @@ function productOptions(field) {
       return { value, label: size ? `${model} - ${size}` : model, detail: row.description };
     }
     const caption = name => `${name || "(unnamed)"} (#${value})`;
-    if (source !== "customers") return { value, label: caption(row.name) };
+    if (source === "venues") {
+      const name = row.name?.trim() || "(unnamed)";
+      const date = String(row.date ?? "").trim();
+      const label = venueNames.get(name.toLowerCase()) > 1 && date ? `${name} · ${date}` : name;
+      return { value, label: caption(label), alternate: name };
+    }
     const givenFirst = [row.given_name, row.surname].filter(Boolean).join(" ");
     const surnameFirst = [row.surname, row.given_name].filter(Boolean).join(" ");
     return { value, label: caption(givenFirst), alternate: caption(surnameFirst) };
@@ -150,30 +220,41 @@ function keywordOptions() {
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
+function filterOptionIds(field, text, selectedId) {
+  if (selectedId) return new Set([selectedId]);
+  if (!text) return null;
+  return new Set(productOptions(field).filter(option => option.label.toLowerCase().includes(text))
+    .map(option => String(option.value)));
+}
+
 function matchingProducts() {
-  let models;
-  if (filters.modelId) models = new Set([filters.modelId]);
-  else if (filters.model) {
-    models = new Set(productOptions("model_id")
-      .filter(option => option.label.toLowerCase().includes(filters.model))
-      .map(option => String(option.value)));
-  }
-  const keywordProducts = filters.keyword && new Set(data.links
-    .filter(row => {
+  const models = filterOptionIds("model_id", filters.model, filters.modelId);
+  const venues = filterOptionIds("sold_at", filters.venue, filters.venueId);
+  const keywordMatches = (filters.keywords ?? []).map(term => {
+    const exact = data.tables.keywords.rows.some(row => row.keyword.toLowerCase() === term);
+    return new Set(data.links.filter(row => {
       const keyword = row.keyword.toLowerCase();
-      return filters.exactKeyword ? keyword === filters.keyword : keyword.includes(filters.keyword);
-    })
-    .map(row => row.product_id));
+      return exact ? keyword === term : keyword.includes(term);
+    }).map(row => row.product_id));
+  });
   const matchesFlag = (value, choice) => !choice || (value === 1) === (choice === "1");
   return data.tables.products.rows.filter(row =>
     (!models || models.has(String(row.model_id))) &&
+    (!venues || (row.available_at ?? []).some(id => venues.has(String(id)))) &&
     matchesFlag(row.handle, filters.handle) &&
     matchesFlag(row.sold, filters.sold) &&
-    (!keywordProducts || keywordProducts.has(row.product_id)));
+    keywordMatches.every(matches => matches.has(row.product_id)));
 }
 
 function toggleSaleFields() {
-  for (const name of ["sold_at", "customer_id"]) byId(name).disabled = !byId("sold").checked;
+  const sold = byId("sold").checked;
+  for (const name of ["sold_at", "sold_on", "customer_id"]) byId(name).disabled = !sold;
+  byId("available_at").disabled = sold;
+  if (sold) {
+    byId("available_at").value = "";
+    delete byId("available_at").dataset.choiceId;
+  }
+  renderAvailability();
 }
 
 function navigation() {
@@ -194,6 +275,9 @@ function move(direction) {
 
 function showProduct(product) {
   current = product;
+  availableVenues = new Set((product?.available_at ?? []).map(String));
+  byId("available_at").value = "";
+  delete byId("available_at").dataset.choiceId;
   byId("search-id").value = product?.product_id ?? "";
   byId("product_id").required = Boolean(product);
   byId("product_id").placeholder = product ? "Enter a unique ID" : "Auto if blank";
@@ -221,33 +305,76 @@ function showProduct(product) {
   status();
 }
 
+function removableTag(name, removeLabel, onRemove, disabled = false) {
+  const tag = element("span", name, "tag");
+  const remove = element("button", "×", "tag-remove");
+  remove.type = "button";
+  remove.disabled = disabled;
+  remove.setAttribute("aria-label", removeLabel);
+  remove.addEventListener("click", () => { if (!remove.disabled) onRemove(remove); });
+  tag.append(remove);
+  return tag;
+}
+
+function renderAvailability() {
+  const sold = byId("sold").checked;
+  byId("available_at").placeholder = sold ? "Unavailable once sold" : "Choose a venue";
+  const venues = productOptions("sold_at");
+  const tags = sold ? [] : [...availableVenues].map(id => {
+    const name = venues.find(venue => String(venue.value) === id)?.label ?? `Venue #${id}`;
+    return removableTag(name, `Remove ${name} from Available at`, () => updateAvailability(id, true));
+  });
+  byId("available-tags").replaceChildren(...tags);
+}
+
+async function updateAvailability(id, remove = false) {
+  const save = byId("save-product");
+  if (byId("sold").checked || save.disabled) return false;
+  const product = current;
+  try {
+    if (product && product.sold !== 1) {
+      save.disabled = true;
+      const path = remove ? "/api/availability/remove" : "/api/availability";
+      const result = await request(path, { product_id: product.product_id, venue_id: id });
+      product.available_at = result.available_at;
+      const row = data.tables.products.rows.find(row => row.product_id === product.product_id);
+      if (row) row.available_at = result.available_at;
+      if (current === product) availableVenues = new Set(result.available_at.map(String));
+      navigation();
+    } else if (remove) availableVenues.delete(id);
+    else availableVenues.add(id);
+    if (current === product) renderAvailability();
+    status();
+    return true;
+  } catch (error) {
+    status(error.message, true);
+    return false;
+  } finally {
+    save.disabled = false;
+  }
+}
+
 function renderKeywords() {
   byId("keyword").disabled = !current;
   byId("keyword").placeholder = current
     ? "Type a keyword, then press Return" : "Save the product to add keywords";
   const tags = data.links.filter(row => row.product_id === current?.product_id);
-  byId("keyword-tags").replaceChildren(...tags.map(row => {
-    const tag = element("span", row.keyword, "tag");
-    const remove = element("button", "×", "tag-remove");
-    remove.type = "button";
-    remove.setAttribute("aria-label", `Remove ${row.keyword} from this product`);
-    remove.addEventListener("click", async () => {
+  byId("keyword-tags").replaceChildren(...tags.map(row =>
+    removableTag(row.keyword, `Remove ${row.keyword} from this product`, async remove => {
       remove.disabled = true;
       try {
         await request("/api/keyword/remove", row);
         data.links = data.links.filter(link =>
           link.product_id !== row.product_id || link.keyword !== row.keyword);
         renderKeywords();
+        renderKeywordLibrary(byId("keyword-library"));
         navigation();
         status("Keyword removed.");
       } catch (error) {
         remove.disabled = false;
         status(error.message, true);
       }
-    });
-    tag.append(remove);
-    return tag;
-  }));
+    })));
 }
 
 function renderPhotos() {
@@ -255,19 +382,20 @@ function renderPhotos() {
   const image = byId("photo-image");
   const empty = byId("photo-empty");
   const emptyText = empty.lastElementChild;
+  const previous = byId("previous-photo");
+  const next = byId("next-photo");
+  let selected = 0;
   byId("photo-count").textContent = `${photos.length} photo${photos.length === 1 ? "" : "s"}`;
-  const options = photos.length > 1 ? photos.map((_, index) => {
-    const button = element("button", `Photo ${index + 1}`);
-    button.addEventListener("click", () => show(index));
-    return button;
-  }) : [];
-  byId("photo-options").replaceChildren(...options);
+  byId("photo-options").hidden = photos.length < 2;
 
   function show(index) {
+    selected = index;
     const photo = photos[index];
     image.hidden = !photo;
     empty.hidden = Boolean(photo);
-    byId("photo-name").textContent = photo?.filename || "";
+    const filename = byId("photo-name");
+    if (filename.firstElementChild) textObserver.unobserve(filename.firstElementChild);
+    filename.replaceChildren(...(photo?.filename ? [clippedText(photo.filename, "Filename")] : []));
     if (photo) {
       image.alt = photo.filename || `Photo of product #${photo.product_id}`;
       image.src = `/api/photo/${photo.photo_id}?size=${photo.image}`;
@@ -275,8 +403,12 @@ function renderPhotos() {
       image.removeAttribute("src");
       emptyText.textContent = current ? "No photos linked to this product." : "Save a product to preview its photos.";
     }
-    options.forEach((button, i) => button.setAttribute("aria-pressed", i === index));
+    previous.disabled = index === 0;
+    next.disabled = index + 1 >= photos.length;
+    byId("photo-position").textContent = photos.length > 1 ? `${index + 1} / ${photos.length}` : "";
   }
+  previous.onclick = () => { if (selected > 0) show(selected - 1); };
+  next.onclick = () => { if (selected + 1 < photos.length) show(selected + 1); };
   image.onerror = () => {
     if (!image.hasAttribute("src")) return;
     image.hidden = true;
@@ -284,6 +416,22 @@ function renderPhotos() {
     emptyText.textContent = "This file cannot be previewed in the browser.";
   };
   show(0);
+}
+
+function renderKeywordLibrary(library) {
+  const counts = new Map();
+  for (const { keyword } of data.links) counts.set(keyword, (counts.get(keyword) ?? 0) + 1);
+  const rows = [...data.tables.keywords.rows].sort((a, b) => a.keyword.localeCompare(b.keyword));
+  library.replaceChildren(...rows.map(row => {
+    const count = counts.get(row.keyword) ?? 0;
+    const tag = element("button", undefined, "tag keyword-chip");
+    tag.type = "button";
+    tag.append(element("span", row.keyword, "keyword-name"), element("span", count, "keyword-count"));
+    tag.setAttribute("aria-label", `Edit ${row.keyword}, used by ${count} ${count === 1 ? "product" : "products"}`);
+    tag.addEventListener("click", () => openEditor("keywords", row));
+    return tag;
+  }));
+  if (!rows.length) library.append(element("p", "No keywords yet.", "empty-table"));
 }
 
 function renderRecords() {
@@ -298,6 +446,14 @@ function renderRecords() {
     add.addEventListener("click", () => openEditor(tableName));
     header.append(title, add);
 
+    if (tableName === "keywords") {
+      const library = element("div", undefined, "table-scroll keyword-library");
+      library.id = "keyword-library";
+      renderKeywordLibrary(library);
+      card.append(header, library);
+      return card;
+    }
+
     const scroll = element("div", undefined, "table-scroll");
     const table = element("table");
     table.setAttribute("aria-label", label(tableName));
@@ -309,10 +465,14 @@ function renderRecords() {
       line.tabIndex = 0;
       line.title = "Double-click or press Enter to edit";
       line.addEventListener("dblclick", () => openEditor(tableName, row));
-      line.addEventListener("keydown", event => { if (event.key === "Enter") openEditor(tableName, row); });
+      line.addEventListener("keydown", event => {
+        if (event.target === line && event.key === "Enter") openEditor(tableName, row);
+      });
       for (const column of columns) {
         const value = row[column.name];
-        line.insertCell().textContent = value == null ? "—" : column.type === "BLOB" ? `${value} bytes` : value;
+        const cell = line.insertCell();
+        if (typeof value === "string" && value) cell.append(clippedText(value, label(column.name)));
+        else cell.textContent = value == null ? "—" : column.type === "BLOB" ? `${value} bytes` : value;
       }
     }
     if (!rows.length) {
@@ -325,15 +485,19 @@ function renderRecords() {
     card.append(header, scroll);
     return card;
   });
-  byId("records").replaceChildren(...cards);
+  const records = byId("records");
+  for (const preview of records.querySelectorAll(".clipped-text")) textObserver.unobserve(preview);
+  records.replaceChildren(...cards);
 }
 
 function openEditor(table, row) {
   const columns = data.tables[table].columns;
+  const visibleColumns = table === "keywords" ? columns.filter(column => !column.pk) : columns;
   edit = { table, id: row?.[columns[0].name] ?? null };
+  byId("erase-record").hidden = !row;
   byId("dialog-title").textContent = `${row ? "Edit" : "Add to"} ${table}`;
   byId("dialog-error").textContent = "";
-  const fields = columns.map(column => {
+  const fields = visibleColumns.map(column => {
     const field = element("div", undefined, "record-field");
     const heading = element("label", label(column.name));
     const input = element("input");
@@ -344,17 +508,15 @@ function openEditor(table, row) {
     input.required = Boolean(column.required);
     if (column.type === "BLOB") {
       input.type = "file";
-      if (column.name === "image") {
-        input.addEventListener("change", () => {
-          if (input.files[0]) byId("edit-filename").value = input.files[0].name;
-        });
-      }
       if (row?.[column.name] != null) field.append(heading, input, element("small", "Leave empty to keep the current file."));
       else field.append(heading, input);
     } else {
       if (column.name === "product_id") {
         input.inputMode = "numeric";
         input.pattern = "-?[0-9]+";
+      } else if (column.name === "filename") {
+        input.readOnly = true;
+        input.placeholder = "Assigned when the image is saved";
       } else if (["INTEGER", "INT", "REAL"].includes(column.type)) {
         input.type = "number";
         input.step = column.type === "REAL" ? "any" : "1";
@@ -366,7 +528,7 @@ function openEditor(table, row) {
   });
   byId("record-fields").replaceChildren(...fields);
   byId("record-dialog").showModal();
-  fields[1].querySelector("input").focus();
+  fields[visibleColumns[0].pk ? 1 : 0].querySelector("input").focus();
 }
 
 function readFile(file) {
@@ -384,16 +546,29 @@ async function refreshData() {
   navigation();
 }
 
+function recordBusy(busy) {
+  for (const id of ["save-record", "erase-record", "cancel-edit"]) byId(id).disabled = busy;
+}
+
+async function finishRecordEdit(message) {
+  await refreshData();
+  renderAvailability();
+  renderKeywords();
+  renderPhotos();
+  byId("record-dialog").close();
+  status(message);
+}
+
 byId("record-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const button = byId("save-record");
-  button.disabled = true;
+  if (byId("save-record").disabled) return;
+  recordBusy(true);
   byId("dialog-error").textContent = "";
   try {
     const { table, id } = edit;
     const values = {};
     let uploadName;
-    for (const input of byId("record-fields").querySelectorAll("input:not(:disabled)")) {
+    for (const input of byId("record-fields").querySelectorAll("input:not(:disabled):not([readonly])")) {
       if (input.type === "file") {
         const file = input.files[0];
         if (!file) continue;
@@ -402,38 +577,74 @@ byId("record-form").addEventListener("submit", async event => {
       } else values[input.name] = input.value.trim();
     }
     await request(`/api/table/${table}`, { id, values, upload_name: uploadName });
-    await refreshData();
-    renderKeywords();
-    renderPhotos();
-    byId("record-dialog").close();
-    status("Record saved.");
+    await finishRecordEdit("Record saved.");
   } catch (error) {
     byId("dialog-error").textContent = error.message;
   } finally {
-    button.disabled = false;
+    recordBusy(false);
   }
 });
 byId("cancel-edit").addEventListener("click", () => byId("record-dialog").close());
+byId("record-dialog").addEventListener("cancel", event => {
+  if (byId("save-record").disabled) event.preventDefault();
+});
+byId("erase-record").addEventListener("click", async () => {
+  if (edit?.id == null || byId("erase-record").disabled) return;
+  const { table, id } = edit;
+  const note = table === "photos" ? " Any saved copy in photos/ will stay on disk." : "";
+  if (!window.confirm(`Erase this record?${note}`)) return;
+  recordBusy(true);
+  byId("dialog-error").textContent = "";
+  try {
+    await request(`/api/table/${table}/erase`, { id });
+    await finishRecordEdit("Record erased.");
+  } catch (error) {
+    byId("dialog-error").textContent = error.message;
+  } finally {
+    recordBusy(false);
+  }
+});
 
 for (const field of Object.keys(lookupFields)) {
   autocomplete(byId(field), () => productOptions(field));
 }
 autocomplete(byId("keyword"), keywordOptions);
 autocomplete(byId("filter-model"), () => productOptions("model_id"));
-autocomplete(byId("filter-keyword"), keywordOptions);
+autocomplete(byId("filter-available"), () => productOptions("sold_at"));
+autocomplete(byId("filter-keyword"), keywordOptions, { commaSeparated: true });
+const availableOptions = () => productOptions("sold_at")
+  .filter(venue => !availableVenues.has(String(venue.value)));
+autocomplete(byId("available_at"), availableOptions);
+byId("availability-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const input = byId("available_at");
+  if (input.disabled || !input.value.trim()) return;
+  const venue = selectedOption(input, availableOptions());
+  if (!venue) {
+    status("Choose a venue from the Available at suggestions.", true);
+    return;
+  }
+  const value = input.value;
+  if (await updateAvailability(String(venue.value)) && input.value === value) {
+    input.value = "";
+    delete input.dataset.choiceId;
+  }
+});
 
 byId("product-filters").addEventListener("submit", event => {
   event.preventDefault();
   if (!data) return;
   const model = byId("filter-model");
+  const venue = byId("filter-available");
   const keyword = byId("filter-keyword");
   filters = {
     model: model.value.trim().toLowerCase(),
     modelId: model.dataset.choiceId,
+    venue: venue.value.trim().toLowerCase(),
+    venueId: venue.dataset.choiceId,
     handle: byId("filter-handle").value,
     sold: byId("filter-sold").value,
-    keyword: keyword.value.trim().toLowerCase(),
-    exactKeyword: Boolean(keyword.dataset.choiceId)
+    keywords: keywordParts(keyword.value).map(part => keywordTerm(part).toLowerCase()).filter(Boolean)
   };
   const { products, index } = navigation();
   status();
@@ -444,23 +655,48 @@ byId("product-filters").addEventListener("submit", event => {
 byId("product-filters").addEventListener("reset", () => {
   filters = {};
   delete byId("filter-model").dataset.choiceId;
-  delete byId("filter-keyword").dataset.choiceId;
+  delete byId("filter-available").dataset.choiceId;
   if (data) navigation();
   status();
 });
 
-byId("sold").addEventListener("change", toggleSaleFields);
+byId("sold").addEventListener("change", () => {
+  if (byId("sold").checked) {
+    const first = availableVenues.values().next().value;
+    const venue = productOptions("sold_at").find(option => String(option.value) === first);
+    if (venue) {
+      const soldAt = byId("sold_at");
+      soldAt.value = venue.label;
+      soldAt.dataset.choiceId = String(venue.value);
+    }
+    const today = new Date();
+    const month = String(today.getMonth() + 1).padStart(2, "0");
+    const day = String(today.getDate()).padStart(2, "0");
+    byId("sold_on").value = `${today.getFullYear()}-${month}-${day}`;
+  }
+  toggleSaleFields();
+});
 
 byId("product-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!data) return;
   const button = byId("save-product");
+  if (button.disabled) return;
   button.disabled = true;
   try {
-    const values = {
-      sold: byId("sold").checked ? 1 : 0,
-      handle: byId("handle").checked ? 1 : 0
-    };
+    const available = byId("available_at");
+    const sold = byId("sold").checked;
+    let venue;
+    if (!available.disabled && available.value.trim()) {
+      venue = selectedOption(available, availableOptions());
+      if (!venue) throw new Error("Choose a venue from the Available at suggestions, or clear the field.");
+    }
+    if ((venue || (sold && current?.sold !== 1)) && !data.supports_venue_on_save) {
+      throw new Error(restartForAvailability);
+    }
+    const values = { sold: sold ? 1 : 0, handle: byId("handle").checked ? 1 : 0 };
+    if (sold || !current || current.sold === 1) values.available_at = sold ? null : [...availableVenues];
+    if (venue) values.venue_to_add = String(venue.value);
     for (const name of productFields) {
       const input = byId(name);
       if (input.disabled) continue;
@@ -532,5 +768,103 @@ byId("product-qr").addEventListener("click", () => {
   byId("qr-dialog").showModal();
 });
 byId("close-qr").addEventListener("click", () => byId("qr-dialog").close());
+
+let venuePreview = null;
+let venueMacroRemoves = false;
+
+function resetVenuePreview() {
+  venuePreview = null;
+  byId("macro-plan").hidden = true;
+  byId("macro-error").textContent = "";
+  byId("apply-venue-macro").disabled = true;
+}
+
+function venueMacroBusy(busy) {
+  for (const id of ["macro-venue", "macro-ids", "close-venue-macro", "preview-venue-macro"]) {
+    byId(id).disabled = busy;
+  }
+  byId("apply-venue-macro").disabled = busy || !venuePreview?.body.confirmed.length;
+}
+
+function openVenueMacro(remove) {
+  if (!data) return;
+  venueMacroRemoves = remove;
+  byId("venue-macro-title").textContent = remove ? "Remove all products from venue" : "Add products to venue";
+  byId("macro-ids-label").hidden = remove;
+  byId("macro-ids").hidden = remove;
+  byId("macro-ids").required = !remove;
+  const apply = byId("apply-venue-macro");
+  apply.textContent = remove ? "Remove links" : "Apply";
+  apply.classList.toggle("danger", remove);
+  apply.classList.toggle("primary", !remove);
+  const prompt = element("option", "Choose a venue");
+  prompt.value = "";
+  const options = productOptions("sold_at").map(venue => {
+    const option = element("option", venue.label);
+    option.value = String(venue.value);
+    return option;
+  });
+  const select = byId("macro-venue");
+  select.replaceChildren(prompt, ...options);
+  select.value = "";
+  byId("macro-ids").value = "";
+  resetVenuePreview();
+  byId("venue-macro").showModal();
+}
+byId("open-venue-macro").addEventListener("click", () => openVenueMacro(false));
+byId("open-remove-venue-macro").addEventListener("click", () => openVenueMacro(true));
+byId("macro-venue").addEventListener("change", resetVenuePreview);
+byId("macro-ids").addEventListener("input", resetVenuePreview);
+byId("close-venue-macro").addEventListener("click", () => byId("venue-macro").close());
+byId("venue-macro").addEventListener("cancel", event => {
+  if (byId("preview-venue-macro").disabled) event.preventDefault();
+});
+
+byId("venue-macro-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (byId("preview-venue-macro").disabled) return;
+  resetVenuePreview();
+  const batch = { venue_id: byId("macro-venue").value };
+  if (!venueMacroRemoves) batch.ids = byId("macro-ids").value;
+  const endpoint = venueMacroRemoves ? "/api/macros/venue/remove" : "/api/macros/venue";
+  venueMacroBusy(true);
+  try {
+    const plan = await request(`${endpoint}/preview`, batch);
+    const groups = venueMacroRemoves ? { eligible: "Will remove" }
+      : { eligible: "Will add", missing: "Missing", sold: "Sold", linked: "Already linked" };
+    const details = Object.entries(groups).map(([key, heading]) =>
+      element("li", `${heading} (${plan[key].length}) · ${plan[key].join(", ") || "None"}`));
+    byId("macro-plan").replaceChildren(...details);
+    byId("macro-plan").hidden = false;
+    venuePreview = { endpoint, body: { ...batch, confirmed: plan.eligible } };
+  } catch (error) {
+    byId("macro-error").textContent = error.message;
+  } finally {
+    venueMacroBusy(false);
+  }
+});
+
+byId("apply-venue-macro").addEventListener("click", async () => {
+  if (byId("apply-venue-macro").disabled || !venuePreview?.body.confirmed.length) return;
+  venueMacroBusy(true);
+  try {
+    const plan = await request(`${venuePreview.endpoint}/apply`, venuePreview.body);
+    await refreshData();
+    const saved = data.tables.products.rows.find(row => row.product_id === current?.product_id);
+    if (saved && current.sold !== 1) {
+      current.available_at = saved.available_at;
+      availableVenues = new Set((saved.available_at ?? []).map(String));
+      renderAvailability();
+    }
+    byId("venue-macro").close();
+    const action = venueMacroRemoves ? "removed from" : "added to";
+    status(`Venue ${action} ${plan.eligible.length} ${plan.eligible.length === 1 ? "product" : "products"}.`);
+  } catch (error) {
+    resetVenuePreview();
+    byId("macro-error").textContent = error.message;
+  } finally {
+    venueMacroBusy(false);
+  }
+});
 
 refreshData().then(() => showProduct(null)).catch(error => status(error.message, true));
