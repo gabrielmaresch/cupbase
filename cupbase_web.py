@@ -27,21 +27,6 @@ PHOTO_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"
                "image/avif", "image/heic", "image/heif"}
 
 
-def upgrade_storage(db):
-    """Add storage support to older databases, leaving their products unassigned."""
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS storage_sites (
-                storage_site_id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(trim(name)) > 0)
-            )
-        """)
-        # table_info returns (cid, name, type, notnull, default, pk). Index 1 is the name.
-        if not any(column[1] == "storage_site_id" for column in db.execute("PRAGMA table_info(products)")):
-            db.execute("ALTER TABLE products ADD COLUMN storage_site_id INTEGER REFERENCES storage_sites(storage_site_id)")
-
-
 def columns_for(db, table):
     """Return column metadata for the forms and the shared save handler.
 
@@ -105,7 +90,7 @@ def dashboard(db):
         JOIN products USING (product_key) JOIN keywords USING (keyword_id)
         ORDER BY keyword COLLATE NOCASE
     """)
-    return {"tables": tables, "links": [dict(row) for row in links], "supports_venue_on_save": True}
+    return {"tables": tables, "links": [dict(row) for row in links]}
 
 
 def field_value(value, kind):
@@ -315,16 +300,9 @@ def validate_product_date(value, name, allow_year=False):
     raise ValueError(f"Enter a valid {name} in {format_text} format.")
 
 
-def matching_keyword(db, keyword, product_key=None):
+def matching_keyword(db, keyword):
     """Return the keyword ID for a case-insensitive match, or None."""
-    # EXISTS sorts an already-linked spelling first if older data contains case variants.
-    # Example candidate: (5, "Glazed").
-    candidates = db.execute("""
-        SELECT keyword_id, keyword FROM keywords
-        ORDER BY EXISTS (
-            SELECT 1 FROM product_keywords WHERE keyword_id = keywords.keyword_id AND product_key = ?
-        ) DESC, keyword_id
-    """, (product_key,))
+    candidates = db.execute("SELECT keyword_id, keyword FROM keywords ORDER BY keyword_id")
     search_text = keyword.casefold()
     for keyword_id, existing_text in candidates:
         if existing_text.casefold() == search_text:
@@ -353,13 +331,7 @@ def save_row(db, table, row_id, values, upload_name=None):
         if saved.get("sold") == 0:
             # A later sale starts with a fresh buyer, venue, and date.
             saved.update(sold_at=None, sold_on=None, customer_id=None)
-        try:
-            validate_product_date(saved.get("production_date"), "Production date", allow_year=True)
-        except ValueError:
-            # Keep an older date as entered if the edit leaves that field alone.
-            previous = db.execute("SELECT production_date FROM products WHERE product_id = ?", (row_id,)).fetchone()
-            if not previous or str(previous[0]) != saved["production_date"]:
-                raise
+        validate_product_date(saved.get("production_date"), "Production date", allow_year=True)
         validate_product_date(saved.get("sold_on"), "Sold on date")
     auto_photo_id = table == "photos" and row_id is None and saved.get("photo_id") is None
     if table == "photos" and "product_id" in saved:
@@ -480,7 +452,7 @@ def link_keyword(db, product_id, keyword):
         product = db.execute("SELECT product_key FROM products WHERE product_id = ?", (product_id,)).fetchone()
         if product is None:
             raise ValueError("No product with that ID.")
-        keyword_id = matching_keyword(db, keyword, product[0])
+        keyword_id = matching_keyword(db, keyword)
         if keyword_id is None:
             keyword_id = db.execute("INSERT INTO keywords (keyword) VALUES (?)", (keyword,)).lastrowid
         db.execute("""
@@ -659,8 +631,6 @@ class CupbaseHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     with ThreadingHTTPServer(("127.0.0.1", 8000), CupbaseHandler) as server:
-        with CupbaseHandler.database() as db:
-            upgrade_storage(db)
         print("Cupbase is ready at http://127.0.0.1:8000", flush=True)
         try:
             server.serve_forever()

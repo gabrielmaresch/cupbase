@@ -10,8 +10,6 @@ If `cupbase.db` is missing, create it once from [schema.sql](schema.sql).
 sqlite3 cupbase.db < schema.sql
 ```
 
-Existing databases gain storage sites automatically on startup. Back up `cupbase.db` before upgrading.
-
 Start the app with Python 3.
 
 ```sh

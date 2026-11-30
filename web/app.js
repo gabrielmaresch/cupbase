@@ -11,7 +11,6 @@ let filters = {};
 let availableVenues = new Set();
 let pendingSaveRefresh = null;
 let savedDraft;
-const restartForAvailability = "Restart Cupbase with python3 cupbase_web.py, then reload this page.";
 
 async function request(path, body) {
   const options = body === undefined ? {} : {
@@ -19,9 +18,6 @@ async function request(path, body) {
   };
   const response = await fetch(path, options);
   const result = await response.json();
-  if (response.status === 404 && path.startsWith("/api/availability")) {
-    throw new Error(restartForAvailability);
-  }
   if (!response.ok) throw new Error(result.error);
   return result;
 }
@@ -622,7 +618,6 @@ function readFile(file) {
 
 async function refreshData() {
   const snapshot = await request("/api/data");
-  if (!snapshot.tables.storage_sites) throw new Error(restartForAvailability);
   data = snapshot;
   renderRecords();
   navigation();
@@ -846,9 +841,6 @@ async function saveProduct() {
     if (!available.disabled && available.value.trim()) {
       venue = selectedOption(available, availableOptions());
       if (!venue) throw new Error("Choose a venue from the Available at suggestions, or clear the field.");
-    }
-    if ((venue || (sold && current?.sold !== 1)) && !data.supports_venue_on_save) {
-      throw new Error(restartForAvailability);
     }
     const values = { sold: sold ? 1 : 0, handle: byId("handle").checked ? 1 : 0 };
     // available_at replaces the full list for a new or reopened product. venue_to_add adds the
