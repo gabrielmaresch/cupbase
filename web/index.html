@@ -75,7 +75,7 @@
                 </div>
               </div>
               <label for="production_date">Production date</label>
-              <input id="production_date" type="text" placeholder="YYYY-MM-DD">
+              <input id="production_date" type="text" placeholder="YYYY or YYYY-MM-DD">
               <div class="product-summary">
                 <label for="price">Price (€)</label>
                 <input id="price" type="number" step="any" inputmode="decimal" placeholder="0.00">
@@ -87,10 +87,15 @@
                 <label for="sold_at">Sold at</label>
                 <input id="sold_at" type="text" autocomplete="off" placeholder="Choose or type a venue">
                 <label for="sold_on">On</label>
-                <input id="sold_on" type="date">
+                <input id="sold_on" type="text" placeholder="YYYY-MM-DD">
               </div>
               <label for="customer_id">Customer</label>
               <input id="customer_id" type="text" autocomplete="off" placeholder="Choose or type a customer">
+              <div class="product-summary">
+                <label for="storage_site_id">Storage site</label>
+                <input id="storage_site_id" type="text" autocomplete="off" placeholder="Choose or type a site">
+                <button id="create-storage-site" type="button">Create site</button>
+              </div>
             </div>
             <div class="product-actions">
               <button class="primary" id="save-product" title="Save product (Return)">Save product</button>
@@ -152,6 +157,10 @@
         <span aria-hidden="true">−</span>
         Remove all products from venue
       </button>
+      <button id="open-storage-list" class="macro-tile macro-storage" type="button">
+        <span aria-hidden="true">☰</span>
+        Storage list
+      </button>
     </section>
   </main>
 
@@ -168,6 +177,33 @@
         <button id="close-venue-macro" type="button">Close</button>
         <button id="preview-venue-macro" type="submit">Preview</button>
         <button id="apply-venue-macro" class="primary" type="button" disabled>Apply</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="storage-list-dialog" aria-labelledby="storage-list-title">
+    <h2 id="storage-list-title">Storage list</h2>
+    <fieldset id="storage-list-sites">
+      <legend>Select storage sites</legend>
+      <div id="storage-list-options"></div>
+    </fieldset>
+    <div class="storage-results-header">
+      <strong>Results</strong>
+      <label class="storage-photo-option"><input id="storage-list-photos" type="checkbox">Include photos</label>
+    </div>
+    <div id="storage-list-results" class="storage-results" aria-live="polite"></div>
+    <footer>
+      <form method="dialog"><button>Close</button></form>
+      <button id="print-storage-list" class="primary" type="button" disabled>Print</button>
+    </footer>
+  </dialog>
+  <section id="storage-print" class="storage-results"></section>
+  <dialog id="unsaved-product" aria-labelledby="unsaved-product-title">
+    <h2 id="unsaved-product-title">Unsaved product changes</h2>
+    <form method="dialog">
+      <footer>
+        <button value="cancel" autofocus>Keep editing</button>
+        <button value="discard">Discard</button>
+        <button class="primary" value="save">Save and continue</button>
       </footer>
     </form>
   </dialog>

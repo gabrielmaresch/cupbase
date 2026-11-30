@@ -24,18 +24,24 @@ CREATE TABLE keywords (
     keyword TEXT NOT NULL UNIQUE
 );
 
+CREATE TABLE storage_sites (
+    storage_site_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(trim(name)) > 0)
+);
 
+-- Other tables link to product_key so product_id can be edited.
 CREATE TABLE products (
     product_key INTEGER PRIMARY KEY,
     product_id INTEGER NOT NULL UNIQUE CHECK (typeof(product_id) = 'integer'),
     model_id TEXT,
     production_date DATE,    
     price REAL,
-    sold BOOLEAN NOT NULL DEFAULT 0 CHECK (handle IN (0, 1)), 
+    sold BOOLEAN NOT NULL DEFAULT 0 CHECK (sold IN (0, 1)),
     sold_at INT,
     customer_id INT,
     handle BOOLEAN NOT NULL DEFAULT 0 CHECK (handle IN (0, 1)),
     sold_on DATE,
+    storage_site_id INTEGER REFERENCES storage_sites(storage_site_id),
 
     FOREIGN KEY (model_id)
         REFERENCES models(model_id),
@@ -47,6 +53,7 @@ CREATE TABLE products (
         REFERENCES venues(venue_id)
 );
 
+-- One row per product-keyword pair lets both sides have multiple links.
 CREATE TABLE product_keywords (
     product_key INTEGER NOT NULL,
     keyword_id INTEGER NOT NULL,
@@ -60,6 +67,7 @@ CREATE TABLE product_keywords (
         REFERENCES keywords(keyword_id)
 );
 
+-- Each row links one unsold product to one venue.
 CREATE TABLE product_availability (
     product_key INTEGER NOT NULL REFERENCES products(product_key),
     venue_id INTEGER NOT NULL REFERENCES venues(venue_id),

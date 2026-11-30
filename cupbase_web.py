@@ -9,8 +9,10 @@ import struct
 import unicodedata
 import zlib
 from contextlib import ExitStack, closing, contextmanager
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from vendor.qrcodegen import QrCode, QrSegment
@@ -18,14 +20,37 @@ from vendor.qrcodegen import QrCode, QrSegment
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = ROOT / "cupbase.db"
-TABLES = ("products", "models", "venues", "customers", "keywords", "photos")
+# The API accepts table names from this list. SQL placeholders bind values such as IDs.
+TABLES = ("products", "models", "venues", "customers", "keywords", "photos", "storage_sites")
 ASSETS = {"/": "index.html", "/style.css": "style.css", "/app.js": "app.js"}
 PHOTO_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp",
                "image/avif", "image/heic", "image/heif"}
 
 
+def upgrade_storage(db):
+    """Add storage support to older databases, leaving their products unassigned."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS storage_sites (
+                storage_site_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(trim(name)) > 0)
+            )
+        """)
+        # table_info returns (cid, name, type, notnull, default, pk). Index 1 is the name.
+        if not any(column[1] == "storage_site_id" for column in db.execute("PRAGMA table_info(products)")):
+            db.execute("ALTER TABLE products ADD COLUMN storage_site_id INTEGER REFERENCES storage_sites(storage_site_id)")
+
+
 def columns_for(db, table):
-    # Example column for products: {"name": "price", "type": "REAL", "required": 0, "pk": 0}
+    """Return column metadata for the forms and the shared save handler.
+
+    Example for products: {"name": "price", "type": "REAL", "required": 0, "pk": 0}.
+    required=0 lets the field be blank. pk=0 means it is outside the primary key.
+    cid is SQLite's column position, which puts the ID column first in this schema.
+    """
+    # For products, (table,) is ("products",). The comma makes it a one-item tuple for the single ?.
+    # Quote "notnull" as a column name and expose it to the form as "required".
     columns = [dict(column) for column in db.execute("""
         SELECT name, type, "notnull" AS required, pk
         FROM pragma_table_info(?) ORDER BY cid
@@ -33,6 +58,7 @@ def columns_for(db, table):
     if table == "products":
         return [column for column in columns if column["name"] != "product_key"]
     if table == "photos":
+        # The photo form edits the public product ID. The photos table stores the internal key.
         for column in columns:
             if column["name"] == "product_key":
                 column["name"] = "product_id"
@@ -40,9 +66,16 @@ def columns_for(db, table):
 
 
 def dashboard(db):
+    """Build the JSON snapshot used by the browser for browsing and editing.
+
+    tables["products"]["rows"] contains entries such as
+    {"product_id": "42", "sold": 0, "available_at": [3, 5], ...}.
+    A sold product has available_at=None. An unsold product without venues has [].
+    """
     tables = {}
     for table in TABLES:
         columns = columns_for(db, table)
+        # Send file sizes in the dashboard. The preview loads image bytes separately.
         projection = ", ".join(
             f"length({col['name']}) AS {col['name']}" if col["type"] == "BLOB" else col["name"]
             for col in columns
@@ -56,7 +89,9 @@ def dashboard(db):
         tables[table] = {"columns": columns, "rows": records}
     products = {row["product_id"]: row for row in tables["products"]["rows"]}
     for row in products.values():
+        row["production_date"] = format_production_date(row["production_date"])
         row["available_at"] = None if row["sold"] == 1 else []
+    # Example availability row: (42, 3) links product 42 to venue 3.
     for product_id, venue_id in db.execute("""
         SELECT product_id, venue_id FROM product_availability JOIN products USING (product_key)
         ORDER BY venue_id
@@ -64,6 +99,7 @@ def dashboard(db):
         venues = products[str(product_id)]["available_at"]
         if venues is not None:
             venues.append(venue_id)
+    # Example keyword link: {"product_id": "42", "keyword": "Glazed"}.
     links = db.execute("""
         SELECT CAST(product_id AS TEXT) AS product_id, keyword FROM product_keywords
         JOIN products USING (product_key) JOIN keywords USING (keyword_id)
@@ -73,6 +109,11 @@ def dashboard(db):
 
 
 def field_value(value, kind):
+    """Convert a submitted value to its SQLite representation.
+
+    Examples: ("42", "INTEGER") gives 42, ("0", "BOOLEAN") gives 0,
+    and ("", "REAL") gives None (SQL NULL). A BLOB arrives as base64 text.
+    """
     if value is None or value == "":
         return None
     if kind == "BLOB":
@@ -89,9 +130,11 @@ def field_value(value, kind):
 
 
 def photo_filename(db, photo_id, upload_name):
+    """Build a filename such as 42-studio-mug-7.jpg using the upload's extension."""
     if (not isinstance(upload_name, str) or not upload_name or upload_name in (".", "..")
             or any(char in upload_name for char in ("/", "\\", "\0"))):
         raise ValueError("The uploaded photo must have a plain filename.")
+    # LEFT JOIN still finds the product if it has no model. Example result: (42, "Studio Mug").
     product_id, model = db.execute("""
         SELECT products.product_id, models.name
         FROM photos JOIN products USING (product_key) LEFT JOIN models USING (model_id)
@@ -107,7 +150,8 @@ class PhotoNameConflict(ValueError):
 
 
 @contextmanager
-def copy_photo(filename, image):
+def copy_photo(filename, image, previous_image=None):
+    """Keep the disk copy in sync if the surrounding database save fails."""
     if not image:
         raise ValueError("The uploaded photo is empty.")
 
@@ -117,9 +161,24 @@ def copy_photo(filename, image):
         raise ValueError("The photos folder must be inside the Cupbase project.")
     target = folder / filename
     try:
-        photo = target.open("xb")
+        photo = target.open("xb")  # Open in binary mode and fail if the file already exists.
     except FileExistsError as error:
-        raise PhotoNameConflict(f'A file named "{filename}" already exists in photos/.') from error
+        # Replace a local copy only if it still matches the photo stored in the database.
+        if previous_image is None or target.is_symlink() or target.read_bytes() != previous_image:
+            raise PhotoNameConflict(f'A file named "{filename}" already exists in photos/.') from error
+        with TemporaryDirectory(dir=folder) as staging:
+            replacement = Path(staging) / "replacement"
+            backup = Path(staging) / "original"
+            replacement.write_bytes(image)
+            backup.write_bytes(previous_image)
+            replacement.replace(target)
+            try:
+                yield  # The caller finishes the database save while the backup is available.
+            except BaseException:
+                # Restore the original if saving the database record fails.
+                backup.replace(target)
+                raise
+        return
     try:
         with photo:
             photo.write(image)
@@ -130,9 +189,11 @@ def copy_photo(filename, image):
 
 
 def save_availability(db, product_id, venues):
+    """Replace the product's entire venue list within the caller's transaction."""
     if not isinstance(venues, list):
         raise ValueError("Available at must be a list of venues.")
     venue_ids = {int(str(venue_id)) for venue_id in venues}
+    # Example result: (17, 0) means internal key 17 and unsold.
     product = db.execute("SELECT product_key, sold FROM products WHERE product_id = ?", (product_id,)).fetchone()
     if product is None:
         raise ValueError("This product no longer exists.")
@@ -144,7 +205,9 @@ def save_availability(db, product_id, venues):
 
 
 def change_availability(db, product_id, venue_id, remove):
+    """Add or remove one venue and return the updated list, for example [3, 5]."""
     with db:
+        # Reserve the write before reading Sold so the check and link update agree.
         db.execute("BEGIN IMMEDIATE")
         product = db.execute("SELECT product_key, sold FROM products WHERE product_id = ?", (product_id,)).fetchone()
         if product is None or product[1] == 1:
@@ -161,6 +224,7 @@ def change_availability(db, product_id, venue_id, remove):
 
 
 def parse_product_ids(text):
+    # Example: "1-3, 2, 8" returns [1, 2, 3, 8].
     ids = set()
     for part in text.split(","):
         match = re.fullmatch(r"(-?[0-9]+)(?:\s*-\s*(-?[0-9]+))?", part.strip())
@@ -179,14 +243,17 @@ def parse_product_ids(text):
 
 
 def batch_add_venue(db, venue_id, text, confirmed=None):
+    """Preview the changes when confirmed is None. Apply only the same eligible IDs."""
     ids = parse_product_ids(text)
     plan = {"eligible": [], "missing": [], "sold": [], "linked": []}
     links = []
+    # Applying a preview locks writes while the eligible IDs are checked again.
     with db:
         db.execute("BEGIN IMMEDIATE" if confirmed is not None else "BEGIN")
         if db.execute("SELECT 1 FROM venues WHERE venue_id = ?", (venue_id,)).fetchone() is None:
             raise ValueError("Choose an existing venue.")
         for product_id in ids:
+            # Example result: (17, 0, 1) means internal key 17, unsold, already linked.
             row = db.execute("""
                 SELECT product_key, sold, EXISTS (
                     SELECT 1 FROM product_availability
@@ -212,6 +279,7 @@ def batch_add_venue(db, venue_id, text, confirmed=None):
 
 
 def batch_remove_venue(db, venue_id, confirmed=None):
+    """Return public IDs linked to this venue, such as {"eligible": ["42", "81"]}."""
     with db:
         db.execute("BEGIN IMMEDIATE" if confirmed is not None else "BEGIN")
         if db.execute("SELECT 1 FROM venues WHERE venue_id = ?", (venue_id,)).fetchone() is None:
@@ -227,33 +295,118 @@ def batch_remove_venue(db, venue_id, confirmed=None):
     return {"eligible": eligible}
 
 
+def format_production_date(value):
+    # SQLite's DATE affinity stores a standalone year as an integer.
+    return f"{value:04d}" if isinstance(value, int) and 1 <= value <= 9999 else value
+
+
+def validate_product_date(value, name, allow_year=False):
+    if value is None:
+        return
+    if allow_year and re.fullmatch(r"[0-9]{4}", value) and value != "0000":
+        return
+    try:
+        # Parsing checks the calendar. Converting back requires the exact YYYY-MM-DD spelling.
+        if date.fromisoformat(value).isoformat() == value:
+            return
+    except ValueError:
+        pass
+    format_text = "YYYY or YYYY-MM-DD" if allow_year else "YYYY-MM-DD"
+    raise ValueError(f"Enter a valid {name} in {format_text} format.")
+
+
+def matching_keyword(db, keyword, product_key=None):
+    """Return the keyword ID for a case-insensitive match, or None."""
+    # EXISTS sorts an already-linked spelling first if older data contains case variants.
+    # Example candidate: (5, "Glazed").
+    candidates = db.execute("""
+        SELECT keyword_id, keyword FROM keywords
+        ORDER BY EXISTS (
+            SELECT 1 FROM product_keywords WHERE keyword_id = keywords.keyword_id AND product_key = ?
+        ) DESC, keyword_id
+    """, (product_key,))
+    search_text = keyword.casefold()
+    for keyword_id, existing_text in candidates:
+        if existing_text.casefold() == search_text:
+            return keyword_id
+    return None
+
+
 def save_row(db, table, row_id, values, upload_name=None):
-    # An omitted field is untouched on edit. This also retains existing photo files.
+    """Insert when row_id is None, otherwise update that row. Return its final ID.
+
+    For example, values={"price": ""} clears the price. If price is absent,
+    the update leaves it alone. A product edit uses its old public ID to find
+    the row, so values={"product_id": "42"} can change the visible ID to 42.
+    """
     columns = columns_for(db, table)
-    record_id = columns[0]["name"]
+    id_column = columns[0]["name"]
     saved = {
         col["name"]: field_value(values[col["name"]], col["type"])
         for col in columns if col["name"] in values and (row_id is None or not col["pk"])
     }
     if table == "photos":
         saved.pop("filename", None)
+        if "image" in saved and (not saved["image"] or not photo_type("", saved["image"]).startswith("image/")):
+            raise ValueError("Choose a supported image file.")
+    if table == "products":
+        if saved.get("sold") == 0:
+            # A later sale starts with a fresh buyer, venue, and date.
+            saved.update(sold_at=None, sold_on=None, customer_id=None)
+        try:
+            validate_product_date(saved.get("production_date"), "Production date", allow_year=True)
+        except ValueError:
+            # Keep an older date as entered if the edit leaves that field alone.
+            previous = db.execute("SELECT production_date FROM products WHERE product_id = ?", (row_id,)).fetchone()
+            if not previous or str(previous[0]) != saved["production_date"]:
+                raise
+        validate_product_date(saved.get("sold_on"), "Sold on date")
     auto_photo_id = table == "photos" and row_id is None and saved.get("photo_id") is None
     if table == "photos" and "product_id" in saved:
+        # Translate the visible ID from the photo form to the foreign key stored in SQLite.
         product = db.execute("SELECT product_key FROM products WHERE product_id = ?",
                              (saved.pop("product_id"),)).fetchone()
         if product is None:
             raise ValueError("No product with that ID.")
         saved["product_key"] = product[0]
+    # The database transaction exits first, so file copies can undo a failed save.
     with ExitStack() as uploads, db:
+        previous_photo = None
+        if table == "photos" and upload_name is not None and row_id is not None:
+            db.execute("BEGIN IMMEDIATE")
+            previous_photo = db.execute(
+                "SELECT filename, image FROM photos WHERE photo_id = ?", (row_id,)
+            ).fetchone()
+        if table == "keywords" and saved.get("keyword"):
+            db.execute("BEGIN IMMEDIATE")
+            existing = matching_keyword(db, saved["keyword"])
+            if existing is not None:
+                if row_id is None:
+                    return existing
+                if existing != int(row_id):
+                    raise ValueError("That keyword already exists.")
+        if table == "products" and "storage_site_id" in saved:
+            sold = saved.get("sold")
+            if sold is None and row_id is not None:
+                db.execute("BEGIN IMMEDIATE")
+                product = db.execute("SELECT sold FROM products WHERE product_id = ?", (row_id,)).fetchone()
+                sold = product["sold"] if product else 0
+            if sold == 1:
+                saved.pop("storage_site_id")
         if row_id is None:
             if table == "products":
                 saved.setdefault("product_id", None)
             if saved:
-                next_id = "coalesce(?, (SELECT max(0, coalesce(max(product_id), 0)) + 1 FROM products))"
-                placeholders = ", ".join(next_id if table == "products" and name == "product_id" else "?"
-                                         for name in saved)
+                # COALESCE takes the entered ID or assigns the next one. An empty table starts at 1.
+                product_id_value = """
+                    COALESCE(?, (SELECT MAX(0, COALESCE(MAX(product_id), 0)) + 1 FROM products))
+                """
+                placeholders = ", ".join(
+                    product_id_value if table == "products" and name == "product_id" else "?"
+                    for name in saved
+                )
                 row_id = db.execute(
-                    f"INSERT INTO {table} ({', '.join(saved)}) VALUES ({placeholders}) RETURNING {record_id}",
+                    f"INSERT INTO {table} ({', '.join(saved)}) VALUES ({placeholders}) RETURNING {id_column}",
                     tuple(saved.values()),
                 ).fetchone()[0]
             else:
@@ -261,18 +414,23 @@ def save_row(db, table, row_id, values, upload_name=None):
         elif table == "products" and "product_id" in saved and saved["product_id"] is None:
             raise ValueError("Enter a Product ID.")
         elif saved:
+            # Example: UPDATE products SET price = ? WHERE product_id = ? with (12.50, "42").
             assignments = ", ".join(f"{name} = ?" for name in saved)
             cursor = db.execute(
-                f"UPDATE {table} SET {assignments} WHERE {record_id} = ?",
+                f"UPDATE {table} SET {assignments} WHERE {id_column} = ?",
                 (*saved.values(), row_id),
             )
             if not cursor.rowcount:
                 raise ValueError("This record no longer exists.")
         if table == "photos" and upload_name is not None:
+            # Generate the filename after the insert or update has set the photo and product IDs.
             while True:
                 filename = photo_filename(db, row_id, upload_name)
+                previous_image = None
+                if previous_photo and (previous_photo[0] or "").casefold() == filename.casefold():
+                    filename, previous_image = previous_photo
                 try:
-                    uploads.enter_context(copy_photo(filename, saved.get("image")))
+                    uploads.enter_context(copy_photo(filename, saved.get("image"), previous_image))
                     break
                 except PhotoNameConflict:
                     if not auto_photo_id:
@@ -282,6 +440,7 @@ def save_row(db, table, row_id, values, upload_name=None):
                     row_id += 1
             db.execute("UPDATE photos SET filename = ? WHERE photo_id = ?", (filename, row_id))
         if table == "products":
+            # Use the new public ID for venue changes if this save renumbered the product.
             if saved.get("product_id") is not None:
                 row_id = saved["product_id"]
             if saved.get("sold") == 1:
@@ -290,6 +449,7 @@ def save_row(db, table, row_id, values, upload_name=None):
                 if "available_at" in values:
                     save_availability(db, row_id, values["available_at"])
                 if "venue_to_add" in values:
+                    # This is the venue still in the input when Save is pressed. Keep existing links.
                     db.execute("""
                         INSERT INTO product_availability (product_key, venue_id)
                         SELECT product_key, ? FROM products WHERE product_id = ? AND sold IS NOT 1
@@ -316,17 +476,17 @@ def link_keyword(db, product_id, keyword):
     if not keyword:
         raise ValueError("Enter a keyword.")
     with db:
+        db.execute("BEGIN IMMEDIATE")
         product = db.execute("SELECT product_key FROM products WHERE product_id = ?", (product_id,)).fetchone()
         if product is None:
             raise ValueError("No product with that ID.")
-        db.execute(
-            "INSERT INTO keywords (keyword) VALUES (?) ON CONFLICT(keyword) DO NOTHING", (keyword,)
-        )
+        keyword_id = matching_keyword(db, keyword, product[0])
+        if keyword_id is None:
+            keyword_id = db.execute("INSERT INTO keywords (keyword) VALUES (?)", (keyword,)).lastrowid
         db.execute("""
-            INSERT INTO product_keywords (product_key, keyword_id)
-            SELECT ?, keyword_id FROM keywords WHERE keyword = ?
+            INSERT INTO product_keywords (product_key, keyword_id) VALUES (?, ?)
             ON CONFLICT(product_key, keyword_id) DO NOTHING
-        """, (product[0], keyword))
+        """, (product[0], keyword_id))
 
 
 def unlink_keyword(db, product_id, keyword):
@@ -346,6 +506,15 @@ def photo_type(filename, image):
             return f"image/{kind}"
     if image[:4] == b"RIFF" and image[8:12] == b"WEBP":
         return "image/webp"
+    if image[4:8] == b"ftyp":
+        box_end = min(len(image), int.from_bytes(image[:4]), 256)
+        brands = {image[8:12], *(image[i:i + 4] for i in range(16, box_end, 4))}
+        if brands & {b"avif", b"avis"}:
+            return "image/avif"
+        if brands & {b"heic", b"heix", b"hevc", b"hevx"}:
+            return "image/heic"
+        if brands & {b"mif1", b"msf1"}:
+            return "image/heif"
     guessed = mimetypes.guess_type(filename or "")[0]
     return guessed if guessed in PHOTO_TYPES else "application/octet-stream"
 
@@ -358,11 +527,13 @@ def product_qr_text(db, product_id):
     """, (product_id,)).fetchone()
     if row is None:
         return None
-    model, date = row
-    return f"Product #{product_id}\nModel: {model or 'Not set'}\nProduction date: {date or 'Not set'}"
+    model, production_date = row
+    return f"Product #{product_id}\nModel: {model or 'Not set'}\nProduction date: {format_production_date(production_date) or 'Not set'}"
 
 
 def qr_png(text):
+    # ECI 26 tells scanners to read the payload as UTF-8. MEDIUM is the minimum
+    # correction level. The encoder can raise it if the symbol fits at the same size.
     segments = [QrSegment.make_eci(26), QrSegment.make_bytes(text.encode("utf-8"))]
     code = QrCode.encode_segments(segments, QrCode.Ecc.MEDIUM)
     scale, border = 8, 4
@@ -374,6 +545,7 @@ def qr_png(text):
             (b"\x00" if code.get_module(x, y) else b"\xff") * scale
             for x in range(-border, size + border)
         )
+        # PNG filter byte 0 precedes each scanline. Repeat it to scale the row vertically.
         rows.append((b"\x00" + pixels) * scale)
 
     def chunk(kind, payload):
@@ -391,7 +563,7 @@ class CupbaseHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(content)
 
@@ -402,7 +574,9 @@ class CupbaseHandler(BaseHTTPRequestHandler):
         port = self.server.server_port
         return (f"127.0.0.1:{port}", f"localhost:{port}")
 
-    def database(self):
+    @staticmethod
+    def database():
+        # mode=rw makes a missing database an error instead of creating an empty one.
         db = sqlite3.connect(DB_PATH.as_uri() + "?mode=rw", uri=True)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
@@ -418,6 +592,7 @@ class CupbaseHandler(BaseHTTPRequestHandler):
                 return self.respond((ROOT / "web" / filename).read_bytes(), mimetypes.guess_type(filename)[0])
             if path == "/api/data":
                 with self.database() as db:
+                    # Read every table in the same snapshot so links and records agree.
                     db.execute("BEGIN")
                     snapshot = dashboard(db)
                 return self.send_json(snapshot)
@@ -484,6 +659,8 @@ class CupbaseHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     with ThreadingHTTPServer(("127.0.0.1", 8000), CupbaseHandler) as server:
+        with CupbaseHandler.database() as db:
+            upgrade_storage(db)
         print("Cupbase is ready at http://127.0.0.1:8000", flush=True)
         try:
             server.serve_forever()

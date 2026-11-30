@@ -1,13 +1,16 @@
 const byId = id => document.getElementById(id);
-const productFields = ["product_id", "model_id", "production_date", "price", "sold_at", "sold_on", "customer_id"];
-const lookupFields = { model_id: "model", sold_at: "venue", customer_id: "customer" };
-const recordTables = ["models", "venues", "customers", "keywords", "photos"];
+const productFields = ["product_id", "model_id", "production_date", "price", "sold_at", "sold_on", "customer_id", "storage_site_id"];
+const lookupFields = { model_id: "model", sold_at: "venue", customer_id: "customer", storage_site_id: "storage site" };
+const saleFields = ["sold_at", "sold_on", "customer_id"];
+const recordTables = ["models", "venues", "customers", "keywords", "photos", "storage_sites"];
+// data is the last server snapshot. current identifies the product whose draft is in the form.
 let data;
 let current = null;
 let edit = null;
 let filters = {};
 let availableVenues = new Set();
 let pendingSaveRefresh = null;
+let savedDraft;
 const restartForAvailability = "Restart Cupbase with python3 cupbase_web.py, then reload this page.";
 
 async function request(path, body) {
@@ -63,6 +66,7 @@ function clippedText(value, field) {
 }
 
 function keywordParts(text) {
+  // Split only at unquoted commas. Example: 'blue, "mug, large"' has two terms.
   const parts = [];
   let start = 0;
   let quoted = false;
@@ -78,11 +82,13 @@ function keywordParts(text) {
 }
 
 function keywordTerm(part) {
+  // Inside a quoted term, two double quotes stand for one literal quote.
   const text = part.trim();
   return text.startsWith('"') ? text.slice(1).replace(/"$/, "").replaceAll('""', '"') : text;
 }
 
 function autocomplete(input, options, { commaSeparated = false } = {}) {
+  // Read options on demand so new records appear after the next server refresh.
   const wrapper = element("div", undefined, "autocomplete");
   const list = element("div", undefined, "autocomplete-list");
   list.id = `${input.id}-options`;
@@ -111,6 +117,7 @@ function autocomplete(input, options, { commaSeparated = false } = {}) {
       parts[parts.length - 1] = parts.length > 1 ? ` ${name}` : name;
       input.value = parts.join(",");
     } else {
+      // The user sees a label such as "Studio Mug - Large". The form saves its model ID.
       input.value = option.label;
       input.dataset.choiceId = String(option.value);
     }
@@ -136,11 +143,13 @@ function autocomplete(input, options, { commaSeparated = false } = {}) {
     input.setAttribute("aria-expanded", String(!list.hidden));
   }
 
+  // Keep the input focused until a mouse click can pick the suggestion.
   list.addEventListener("mousedown", event => event.preventDefault());
   input.addEventListener("focus", show);
   input.addEventListener("click", () => { if (!queryText().trim()) show(); });
   input.addEventListener("blur", close);
   input.addEventListener("input", () => {
+    // Typing after a selection makes the previous ID stale.
     delete input.dataset.choiceId;
     show();
   });
@@ -159,6 +168,7 @@ function autocomplete(input, options, { commaSeparated = false } = {}) {
       const option = matches[active];
       if (option) {
         pick(option);
+        // In the editor, Return also saves or links the choice. Filters wait for a separate submit.
         if (input.form?.id !== "product-form" && input.id !== "keyword" && input.id !== "available_at") {
           event.preventDefault();
         }
@@ -173,7 +183,7 @@ function autocomplete(input, options, { commaSeparated = false } = {}) {
 
 function productOptions(field) {
   if (!data) return [];
-  const sources = { model_id: "models", sold_at: "venues", customer_id: "customers" };
+  const sources = { model_id: "models", sold_at: "venues", customer_id: "customers", storage_site_id: "storage_sites" };
   const source = sources[field];
   const primaryKey = data.tables[source].columns[0].name;
   const rows = data.tables[source].rows;
@@ -186,6 +196,7 @@ function productOptions(field) {
   }
   const options = rows.map(row => {
     const value = row[primaryKey];
+    if (source === "storage_sites") return { value, label: row.name };
     if (source === "models") {
       const model = row.name?.trim() || "(unnamed)";
       const size = row.size?.trim();
@@ -230,10 +241,10 @@ function filterOptionIds(field, text, selectedId) {
     .map(option => String(option.value)));
 }
 
-function matchingProducts() {
-  const models = filterOptionIds("model_id", filters.model, filters.modelId);
-  const venues = filterOptionIds("sold_at", filters.venue, filters.venueId);
-  const keywordMatches = (filters.keywords ?? []).map(term => {
+function matchingProducts(activeFilters = filters) {
+  const models = filterOptionIds("model_id", activeFilters.model, activeFilters.modelId);
+  const venues = filterOptionIds("sold_at", activeFilters.venue, activeFilters.venueId);
+  const keywordMatches = (activeFilters.keywords ?? []).map(term => {
     const exact = data.tables.keywords.rows.some(row => row.keyword.toLowerCase() === term);
     return new Set(data.links.filter(row => {
       const keyword = row.keyword.toLowerCase();
@@ -244,15 +255,17 @@ function matchingProducts() {
   return data.tables.products.rows.filter(row =>
     (!models || models.has(String(row.model_id))) &&
     (!venues || (row.available_at ?? []).some(id => venues.has(String(id)))) &&
-    matchesFlag(row.handle, filters.handle) &&
-    matchesFlag(row.sold, filters.sold) &&
+    matchesFlag(row.handle, activeFilters.handle) &&
+    matchesFlag(row.sold, activeFilters.sold) &&
     keywordMatches.every(matches => matches.has(row.product_id)));
 }
 
 function toggleSaleFields() {
   const sold = byId("sold").checked;
-  for (const name of ["sold_at", "sold_on", "customer_id"]) byId(name).disabled = !sold;
+  for (const name of saleFields) byId(name).disabled = !sold;
   byId("available_at").disabled = sold;
+  byId("storage_site_id").disabled = sold;
+  byId("create-storage-site").disabled = sold;
   if (sold) {
     byId("available_at").value = "";
     delete byId("available_at").dataset.choiceId;
@@ -273,7 +286,39 @@ function move(direction) {
   if (!data || byId("product-form").inert) return;
   const { products, index } = navigation();
   const next = index >= 0 ? index + direction : direction > 0 ? 0 : products.length - 1;
-  if (products[next]) showProduct(products[next]);
+  const id = products[next]?.product_id;
+  if (id != null) leaveProduct(() => {
+    showProduct(data.tables.products.rows.find(row => row.product_id === id) ?? null);
+  });
+}
+
+function productDraft() {
+  // Snapshot text and selected IDs, for example ["Studio Mug - Large", "7"].
+  // Labels can be identical even when the selected records differ.
+  const fields = [...productFields, "available_at"].map(name => {
+    const input = byId(name);
+    return input.disabled ? null : [input.value.trim(), input.dataset.choiceId];
+  });
+  // A saved unsold product writes venue tags immediately. New and reopened products stage them.
+  const stagedVenues = !current || current.sold === 1 ? [...availableVenues].sort() : [];
+  return JSON.stringify([fields, byId("sold").checked, byId("handle").checked, stagedVenues]);
+}
+
+function leaveProduct(action) {
+  if (byId("product-form").inert || byId("save-product").disabled) return;
+  if (productDraft() === savedDraft) {
+    action();
+    return;
+  }
+  const dialog = byId("unsaved-product");
+  // Clear the previous choice so Escape on a reopened dialog keeps the draft.
+  dialog.returnValue = "";
+  dialog.addEventListener("close", async () => {
+    const choice = dialog.returnValue;
+    const canLeave = choice === "discard" || (choice === "save" && await saveProduct());
+    if (canLeave) action();
+  }, { once: true });
+  dialog.showModal();
 }
 
 function showProduct(product) {
@@ -289,7 +334,7 @@ function showProduct(product) {
   byId("product-qr").disabled = !product;
   byId("add-product-photo").disabled = !product;
   for (const name of productFields) {
-    const value = product?.[name];
+    const value = product?.sold !== 1 && saleFields.includes(name) ? null : product?.[name];
     const input = byId(name);
     if (name in lookupFields) {
       const option = productOptions(name).find(option => String(option.value) === String(value));
@@ -302,6 +347,8 @@ function showProduct(product) {
   }
   byId("product-position").textContent = product ? `Product #${product.product_id}` : "New product";
   toggleSaleFields();
+  // Capture the clean form after its inputs and enabled states have been set.
+  savedDraft = productDraft();
   navigation();
   byId("keyword").value = "";
   renderKeywords();
@@ -441,6 +488,7 @@ function renderKeywordLibrary(library) {
 function renderRecords() {
   const cards = recordTables.map(tableName => {
     const { columns, rows } = data.tables[tableName];
+    const visibleColumns = tableName === "storage_sites" ? columns.slice(1) : columns;
     const card = element("section", undefined, "card");
     const header = element("header", undefined, "record-header");
     const title = element("div");
@@ -465,7 +513,7 @@ function renderRecords() {
     const actionHeading = element("th", undefined, "record-action");
     actionHeading.append(element("span", "Actions", "sr-only"));
     headings.append(actionHeading);
-    for (const column of columns) headings.append(element("th", label(column.name)));
+    for (const column of visibleColumns) headings.append(element("th", label(column.name)));
     const body = table.createTBody();
     for (const row of rows) {
       const line = body.insertRow();
@@ -482,7 +530,7 @@ function renderRecords() {
       editButton.setAttribute("aria-label", `Edit ${tableName} record #${row[columns[0].name]}`);
       editButton.addEventListener("click", () => openEditor(tableName, row));
       action.append(editButton);
-      for (const column of columns) {
+      for (const column of visibleColumns) {
         const value = row[column.name];
         const cell = line.insertCell();
         if (typeof value === "string" && value) cell.append(clippedText(value, label(column.name)));
@@ -494,7 +542,7 @@ function renderRecords() {
     }
     if (!rows.length) {
       const empty = body.insertRow().insertCell();
-      empty.colSpan = columns.length + 1;
+      empty.colSpan = visibleColumns.length + 1;
       empty.className = "empty-table";
       empty.textContent = "No records yet.";
     }
@@ -507,13 +555,14 @@ function renderRecords() {
   records.replaceChildren(...cards);
 }
 
-function openEditor(table, row, { productId } = {}) {
+function openEditor(table, row, { productId, storageName } = {}) {
   if (pendingSaveRefresh || byId("product-form").inert) return;
   const columns = data.tables[table].columns;
-  const visibleColumns = table === "keywords" ? columns.filter(column => !column.pk) : columns;
-  edit = { table, id: row?.[columns[0].name] ?? null };
+  const visibleColumns = ["keywords", "storage_sites"].includes(table) ? columns.slice(1) : columns;
+  edit = { table, id: row?.[columns[0].name] ?? null, fromProduct: storageName !== undefined };
   byId("erase-record").hidden = !row;
-  byId("dialog-title").textContent = `${row ? "Edit" : "Add to"} ${table}`;
+  byId("dialog-title").textContent = table === "storage_sites"
+    ? `${row ? "Edit" : "Create"} storage site` : `${row ? "Edit" : "Add to"} ${table}`;
   byId("dialog-error").textContent = "";
   const fields = visibleColumns.map(column => {
     const field = element("div", undefined, "record-field");
@@ -526,6 +575,9 @@ function openEditor(table, row, { productId } = {}) {
     input.required = Boolean(column.required);
     if (column.type === "BLOB") {
       input.type = "file";
+      if (column.name === "image") {
+        input.accept = "image/jpeg,image/png,image/gif,image/webp,image/bmp,image/avif,.heic,.heif";
+      }
       if (row?.[column.name] != null) field.append(heading, input, element("small", "Leave empty to keep the current file."));
       else field.append(heading, input);
     } else {
@@ -540,6 +592,7 @@ function openEditor(table, row, { productId } = {}) {
         input.step = column.type === "REAL" ? "any" : "1";
       }
       input.value = row?.[column.name] ?? (column.name === "product_id" ? productId ?? "" : "");
+      if (column.name === "name" && storageName !== undefined) input.value = storageName;
       field.append(heading, input);
     }
     return field;
@@ -554,6 +607,9 @@ function openEditor(table, row, { productId } = {}) {
 byId("add-product-photo").addEventListener("click", () => {
   if (current) openEditor("photos", null, { productId: current.product_id });
 });
+byId("create-storage-site").addEventListener("click", () => {
+  if (data) openEditor("storage_sites", null, { storageName: byId("storage_site_id").value.trim() });
+});
 
 function readFile(file) {
   return new Promise((resolve, reject) => {
@@ -565,7 +621,9 @@ function readFile(file) {
 }
 
 async function refreshData() {
-  data = await request("/api/data");
+  const snapshot = await request("/api/data");
+  if (!snapshot.tables.storage_sites) throw new Error(restartForAvailability);
+  data = snapshot;
   renderRecords();
   navigation();
 }
@@ -574,12 +632,13 @@ function recordBusy(busy) {
   for (const id of ["save-record", "erase-record", "cancel-edit"]) byId(id).disabled = busy;
 }
 
-async function finishRecordEdit(message) {
+async function finishRecordEdit(message, afterRefresh) {
   byId("record-dialog").close();
   await refreshAfterSave(message, () => {
     renderAvailability();
     renderKeywords();
     renderPhotos();
+    afterRefresh?.();
   });
 }
 
@@ -605,6 +664,8 @@ async function retrySavedRefresh() {
 }
 
 async function refreshAfterSave(message, afterRefresh) {
+  // The POST has succeeded. Hold the form until it can reload the saved record and its final ID.
+  // Retry refresh repeats the read. Resending a successful insert could create a second record.
   pendingSaveRefresh = { message, afterRefresh };
   byId("product-form").inert = true;
   status(message);
@@ -619,19 +680,38 @@ byId("record-form").addEventListener("submit", async event => {
   recordBusy(true);
   byId("dialog-error").textContent = "";
   try {
-    const { table, id } = edit;
+    const { table, id, fromProduct } = edit;
     const values = {};
     let uploadName;
+    // Omit unchosen files so editing another field keeps the existing photo.
     for (const input of byId("record-fields").querySelectorAll("input:not(:disabled):not([readonly])")) {
       if (input.type === "file") {
         const file = input.files[0];
         if (!file) continue;
+        if (input.name === "image") {
+          const preview = new Image();
+          preview.src = URL.createObjectURL(file);
+          try {
+            await preview.decode();
+          } catch {
+            throw new Error("Choose an image that this browser can preview.");
+          } finally {
+            URL.revokeObjectURL(preview.src);
+          }
+          uploadName = file.name;
+        }
         values[input.name] = await readFile(file);
-        if (input.name === "image") uploadName = file.name;
       } else values[input.name] = input.value.trim();
     }
-    await request(`/api/table/${table}`, { id, values, upload_name: uploadName });
-    await finishRecordEdit("Record saved.");
+    const result = await request(`/api/table/${table}`, { id, values, upload_name: uploadName });
+    await finishRecordEdit(fromProduct ? "Storage site created. Save the product to assign it." : "Record saved.",
+      fromProduct ? () => {
+        const site = productOptions("storage_site_id").find(option => option.value === result.id);
+        if (!site) return;
+        const input = byId("storage_site_id");
+        input.value = site.label;
+        input.dataset.choiceId = String(site.value);
+      } : undefined);
   } catch (error) {
     byId("dialog-error").textContent = error.message;
   } finally {
@@ -691,7 +771,7 @@ byId("product-filters").addEventListener("submit", event => {
   const model = byId("filter-model");
   const venue = byId("filter-available");
   const keyword = byId("filter-keyword");
-  filters = {
+  const nextFilters = {
     model: model.value.trim().toLowerCase(),
     modelId: model.dataset.choiceId,
     venue: venue.value.trim().toLowerCase(),
@@ -700,10 +780,15 @@ byId("product-filters").addEventListener("submit", event => {
     sold: byId("filter-sold").value,
     keywords: keywordParts(keyword.value).map(part => keywordTerm(part).toLowerCase()).filter(Boolean)
   };
-  const { products, index } = navigation();
-  status();
-  if (index < 0) showProduct(products[0] ?? null);
-  if (!products.length) status("No products match these filters.");
+  const apply = () => {
+    filters = nextFilters;
+    const { products, index } = navigation();
+    status();
+    if (index < 0) showProduct(products[0] ?? null);
+    if (!products.length) status("No products match these filters.");
+  };
+  if (matchingProducts(nextFilters).some(row => row.product_id === current?.product_id)) apply();
+  else leaveProduct(apply);
 });
 
 byId("product-filters").addEventListener("reset", event => {
@@ -719,7 +804,7 @@ byId("product-filters").addEventListener("reset", event => {
 });
 
 byId("sold").addEventListener("change", () => {
-  if (byId("sold").checked) {
+  if (byId("sold").checked && current?.sold !== 1) {
     const first = availableVenues.values().next().value;
     const venue = productOptions("sold_at").find(option => String(option.value) === first);
     if (venue) {
@@ -742,11 +827,15 @@ productForm.addEventListener("keydown", event => {
   if (!event.repeat && !productForm.inert && !byId("save-product").disabled) productForm.requestSubmit();
 });
 
-productForm.addEventListener("submit", async event => {
+productForm.addEventListener("submit", event => {
   event.preventDefault();
+  saveProduct();
+});
+
+async function saveProduct() {
   if (!data) return;
   const button = byId("save-product");
-  if (button.disabled || productForm.inert) return;
+  if (button.disabled || productForm.inert || !productForm.reportValidity()) return;
   const focused = document.activeElement;
   button.disabled = true;
   productForm.inert = true;
@@ -762,17 +851,24 @@ productForm.addEventListener("submit", async event => {
       throw new Error(restartForAvailability);
     }
     const values = { sold: sold ? 1 : 0, handle: byId("handle").checked ? 1 : 0 };
+    // available_at replaces the full list for a new or reopened product. venue_to_add adds the
+    // venue still in the text box. A sold product sends null and the server clears its links.
     if (sold || !current || current.sold === 1) values.available_at = sold ? null : [...availableVenues];
     if (venue) values.venue_to_add = String(venue.value);
     for (const name of productFields) {
       const input = byId(name);
+      // Omit disabled fields. In particular the last storage site stays recorded after a sale.
       if (input.disabled) continue;
       if (input.value.trim() && name in lookupFields) {
         const option = selectedOption(input, productOptions(name));
+        if (!option && name === "storage_site_id") {
+          throw new Error("Choose a storage site from the suggestions or use Create site.");
+        }
         if (!option) throw new Error(`Select a ${lookupFields[name]} from the suggestions.`);
         values[name] = option.value;
       } else values[name] = input.value.trim();
     }
+    // Find the old row by its original ID. The editable ID inside values can be different.
     const result = await request("/api/table/products", { id: current?.product_id ?? null, values });
     await refreshAfterSave(`Product #${result.id} saved.`, () => {
       const saved = data.tables.products.rows.find(row => row.product_id === result.id);
@@ -781,13 +877,14 @@ productForm.addEventListener("submit", async event => {
         focused.focus({ preventScroll: true });
       }
     });
+    return !pendingSaveRefresh;
   } catch (error) {
     status(error.message, true);
   } finally {
     button.disabled = false;
     productForm.inert = Boolean(pendingSaveRefresh);
   }
-});
+}
 
 byId("keyword-form").addEventListener("submit", async event => {
   event.preventDefault();
@@ -807,14 +904,18 @@ byId("product-search").addEventListener("submit", event => {
   event.preventDefault();
   if (!data || productForm.inert) return;
   const id = BigInt(byId("search-id").value).toString();
-  const product = data.tables.products.rows.find(row => row.product_id === id);
-  if (product) showProduct(product);
+  if (id === current?.product_id) return;
+  if (data.tables.products.rows.some(row => row.product_id === id)) {
+    leaveProduct(() => showProduct(data.tables.products.rows.find(row => row.product_id === id) ?? null));
+  }
   else status("No product with that ID.", true);
 });
 byId("new-product").addEventListener("click", () => {
   if (!data || productForm.inert) return;
-  showProduct(null);
-  byId("model_id").focus();
+  leaveProduct(() => {
+    showProduct(null);
+    byId("model_id").focus();
+  });
 });
 byId("previous").addEventListener("click", () => move(-1));
 byId("next").addEventListener("click", () => move(1));
@@ -937,6 +1038,115 @@ byId("apply-venue-macro").addEventListener("click", async () => {
   } finally {
     venueMacroBusy(false);
   }
+});
+
+// Checkboxes store strings. The empty value corresponds to a NULL storage_site_id in SQLite.
+const storageOptions = () => [...productOptions("storage_site_id"), { value: "", label: "No storage site" }];
+let preparingStoragePrint = false;
+
+function renderStorageList() {
+  const selectedIds = new Set([...byId("storage-list-options").querySelectorAll("input:checked")]
+    .map(input => input.value));
+  const sites = storageOptions().filter(site => selectedIds.has(String(site.value)));
+  const products = data.tables.products.rows.filter(row => row.sold !== 1);
+  const models = new Map(productOptions("model_id").map(model => [String(model.value), model.label]));
+  const includePhotos = byId("storage-list-photos").checked;
+  const firstPhotos = new Map();
+  if (includePhotos) {
+    // The server sorts photos by ID, so the first image found is the first product photo.
+    for (const photo of data.tables.photos.rows) {
+      if (photo.image && !firstPhotos.has(photo.product_id)) firstPhotos.set(photo.product_id, photo);
+    }
+  }
+  const results = byId("storage-list-results");
+  results.replaceChildren();
+  for (const site of sites) {
+    const group = element("section");
+    group.append(element("h3", site.label));
+    const rows = products.filter(row => String(row.storage_site_id ?? "") === String(site.value));
+    if (rows.length) {
+      const table = element("table");
+      table.setAttribute("aria-label", site.label);
+      const headings = table.createTHead().insertRow();
+      headings.append(element("th", "Product ID"), element("th", "Model"));
+      if (includePhotos) headings.append(element("th", "Photo", "storage-photo"));
+      const body = table.createTBody();
+      for (const row of rows) {
+        const line = body.insertRow();
+        line.append(element("td", row.product_id), element("td", models.get(String(row.model_id)) ?? "—"));
+        if (includePhotos) {
+          const photo = firstPhotos.get(row.product_id);
+          const cell = element("td", photo ? undefined : "No photo", "storage-photo");
+          if (photo) {
+            const image = element("img");
+            image.alt = `Product #${row.product_id}`;
+            image.onerror = () => { cell.textContent = "Unavailable"; };
+            image.src = `/api/photo/${photo.photo_id}?size=${photo.image}`;
+            cell.append(image);
+          }
+          line.append(cell);
+        }
+      }
+      group.append(table);
+    } else {
+      group.append(element("p", "No unsold products."));
+    }
+    results.append(group);
+  }
+  byId("print-storage-list").disabled = preparingStoragePrint || !sites.length;
+}
+
+byId("open-storage-list").addEventListener("click", () => {
+  if (!data) return;
+  const options = byId("storage-list-options");
+  options.replaceChildren(...storageOptions().map(site => {
+    const checkbox = element("input");
+    checkbox.type = "checkbox";
+    checkbox.value = String(site.value);
+    const label = element("label", undefined, site.value === "" ? "storage-unassigned" : undefined);
+    label.append(checkbox, element("span", site.label));
+    return label;
+  }));
+  byId("storage-list-photos").checked = false;
+  renderStorageList();
+  byId("storage-list-dialog").showModal();
+});
+byId("storage-list-options").addEventListener("change", renderStorageList);
+byId("storage-list-photos").addEventListener("change", renderStorageList);
+byId("print-storage-list").addEventListener("click", async () => {
+  const button = byId("print-storage-list");
+  if (button.disabled) return;
+  const results = byId("storage-list-results");
+  const first = results.firstElementChild;
+  const report = byId("storage-print");
+  preparingStoragePrint = true;
+  button.disabled = true;
+  // Print a copy of the selected results without the workspace or dialog controls.
+  report.replaceChildren(element("h1", "Storage list"),
+    ...[...results.children].map(group => group.cloneNode(true)));
+  const cleanup = () => {
+    document.body.classList.remove("printing-storage-list");
+    report.replaceChildren();
+    preparingStoragePrint = false;
+    button.textContent = "Print";
+    button.disabled = !results.children.length;
+  };
+  const images = [...report.querySelectorAll("img")];
+  if (images.length) {
+    // The print copy has its own images. Wait until they decode so preview can render them.
+    button.textContent = "Preparing photos…";
+    await Promise.all(images.map(image => image.decode().catch(() => {
+      image.parentElement.textContent = "Unavailable";
+    })));
+  }
+  // The user may close the dialog or change the selection while photos load.
+  if (!byId("storage-list-dialog").open || results.firstElementChild !== first) {
+    cleanup();
+    return;
+  }
+  document.body.classList.add("printing-storage-list");
+  window.addEventListener("afterprint", cleanup, { once: true });
+  window.print();
 });
 
 refreshData().then(() => showProduct(null)).catch(error => status(error.message, true));
